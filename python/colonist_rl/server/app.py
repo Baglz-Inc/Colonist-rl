@@ -32,6 +32,9 @@ REPLAYS.mkdir(parents=True, exist_ok=True)
 MODEL_CANDIDATES = ["models/hard.pt", "runs/ppo/final.pt", "runs/ppo/best.pt", "runs/imitation/model.pt"]
 TIERS = ["Easy", "Medium", "Hard", "Grandmaster"]
 RES = ["wood", "brick", "sheep", "wheat", "ore"]
+# Cap Monte Carlo cost so live games stay snappy.
+INSIGHT_SAMPLES = int(os.environ.get("COLONIST_INSIGHT_SAMPLES", "32"))
+INSIGHT_MIN_INTERVAL = float(os.environ.get("COLONIST_INSIGHT_INTERVAL", "1.5"))
 
 
 def _device():
@@ -86,25 +89,35 @@ class Models:
         return out
 
     @torch.no_grad()
-    def hints(self, game: ce.Game, seat: int, k: int = 3) -> list[dict]:
-        if self.net is None or game.acting_seat() != seat:
+    def policy_topk(self, game: ce.Game, seat: int, k: int = 5) -> list[dict]:
+        if self.net is None:
             return []
-        probs, _ = NetController(self.net, self.dev).evaluate(game, seat)
-        top = np.argsort(-probs)[:k]
-        return [{"action": int(a), "label": ce.describe_action(int(a)), "prob": float(probs[a])} for a in top if probs[a] > 0]
+        probs, value = NetController(self.net, self.dev).evaluate(game, seat)
+        legal = set(game.legal_actions()) if game.acting_seat() == seat else set()
+        order = [a for a in np.argsort(-probs) if probs[a] > 0 and (not legal or a in legal)][:k]
+        return [{"action": int(a), "label": ce.describe_action(int(a)), "prob": float(probs[a])} for a in order]
+
+    def hints(self, game: ce.Game, seat: int, k: int = 3) -> list[dict]:
+        if game.acting_seat() != seat:
+            return []
+        return self.policy_topk(game, seat, k)
 
 
 models = Models()
 app = FastAPI(title="colonist-rl")
 
 
-def public_state(game: ce.Game, viewer: int | None) -> dict:
-    """Game state as the viewer may see it. `viewer=None` shows everything (NPC-only games, replays)."""
+def public_state(game: ce.Game, viewers: list[int] | None) -> dict:
+    """Game state as the listed seats may see it.
+
+    `viewers=None` shows every hand (NPC-only games and replays).
+    `viewers=[...]` shows only those seats' hands — used for one or more humans on one socket.
+    """
     s = json.loads(game.state_json())
     hands, devs = s.pop("hands"), s.pop("dev_hand")
     s["players"] = []
     for p in range(4):
-        show = viewer is None or viewer == p
+        show = viewers is None or p in viewers
         s["players"].append({
             "cards": sum(hands[p]),
             "hand": hands[p] if show else None,
@@ -120,6 +133,72 @@ def public_state(game: ce.Game, viewer: int | None) -> dict:
     return s
 
 
+def _rollout_bot_name() -> str:
+    return models.medium
+
+
+def build_insights(game: ce.Game, focus: int, seats: list[str], search: dict | None = None) -> dict:
+    """Assemble agent insights for `focus`. Numbers come from the net, search, or rollouts."""
+    t0 = time.time()
+    prod = game.expected_production()
+    ports = game.port_access()
+    bot = _rollout_bot_name()
+    raw = json.loads(game.insight_rollouts(focus, INSIGHT_SAMPLES, int(time.time() * 1000) % (1 << 31), bot, TUNED))
+    prio = game.resource_priority(focus, bot, TUNED)
+    plan_raw = game.plan_hint(focus, bot, TUNED)
+    plan = json.loads(plan_raw) if plan_raw else None
+
+    net_win = None
+    top_moves = []
+    source = "heuristic"
+    if models.net is not None:
+        o = game.observe(focus)
+        net_win = models.win_probs(o, np.array([focus]))[0].tolist()
+        if game.acting_seat() == focus:
+            top_moves = models.policy_topk(game, focus, 5)
+            source = "network"
+        else:
+            # What-would-agent-do: evaluate from focus seat even when not acting.
+            top_moves = models.policy_topk(game, focus, 5)
+            source = "network"
+
+    valued = int(np.argmax(prio))
+    port_labels = []
+    for r, name in enumerate(RES):
+        if ports[focus][r]:
+            port_labels.append(f"2:1 {name}")
+    if ports[focus][5]:
+        port_labels.append("3:1 any")
+
+    out = {
+        "focus": focus,
+        "source": source,
+        "model_loaded": models.net is not None,
+        "method": raw["method"],
+        "samples": raw["samples"],
+        "ms": 1000 * (time.time() - t0),
+        "estimate": True,
+        "rollout": {
+            "win_rate": raw["win_rate"],
+            "longest_road_rate": raw["longest_road_rate"],
+            "largest_army_rate": raw["largest_army_rate"],
+            "expected_turns_to_win": raw["expected_turns_to_win"],
+            "exit": raw["exit"],
+            "no_winner_rate": raw["no_winner_rate"],
+        },
+        "net_win": net_win,
+        "top_moves": top_moves,
+        "search": search,
+        "production": prod,
+        "ports": port_labels,
+        "resource_priority": prio,
+        "valued_resource": RES[valued],
+        "plan": plan,
+        "seats": seats,
+    }
+    return out
+
+
 @app.get("/api/meta")
 def meta():
     return {
@@ -128,6 +207,7 @@ def meta():
         "medium": models.medium,
         "model": models.model_path,
         "constants": C,
+        "insight_samples": INSIGHT_SAMPLES,
         "topology": {k: np.asarray(TOPO[k]).tolist() for k in ("tile_xy", "vertex_xy", "edge_vertices", "tile_vertices")},
     }
 
@@ -138,6 +218,8 @@ def list_replays():
     for p in sorted(REPLAYS.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)[:200]:
         try:
             d = json.loads(p.read_text())
+            if d.get("winner") is None and not d.get("finished"):
+                continue
             out.append({"id": p.stem, "seats": d["seats"], "winner": d.get("winner"), "actions": len(d["actions"]), "time": d.get("time")})
         except (OSError, ValueError, KeyError):
             continue
@@ -183,27 +265,51 @@ class Session:
         self.rid = ""
         self.delay = 0.35
         self.show_hints = True
+        self.friendly_robber = False
+        self.insight_seat = 0
+        self._insight_task: asyncio.Task | None = None
+        self._insight_token = 0
+        self._last_insight_at = 0.0
+        self._insight_dirty = False
+        self._pending_search: dict | None = None
+        self.win_hist: list[list[float]] = []
 
     @property
     def humans(self) -> list[int]:
         return [i for i, s in enumerate(self.seats) if s == "Human"]
 
-    def viewer(self) -> int | None:
+    def viewers(self) -> list[int] | None:
+        """Seats whose private hands this socket may see. None = show all (NPC spectate)."""
         h = self.humans
-        return h[0] if len(h) == 1 else None
+        if not h:
+            return None
+        return h
 
     async def new(self, msg: dict):
         self.seats = list(msg.get("seats") or ["Human", "Hard", "Medium", "Easy"])
         if len(self.seats) != 4:
             raise ValueError("4 seats expected")
-        self.seed = int(msg.get("seed") or int(time.time() * 1000) % (1 << 31))
+        self.seed = int(msg.get("seed") if msg.get("seed") not in (None, "") else int(time.time() * 1000) % (1 << 31))
         self.delay = float(msg.get("delay", 0.35))
         self.show_hints = bool(msg.get("hints", True))
-        self.game = ce.Game(self.seed, bool(msg.get("friendly_robber", False)), True)
+        self.friendly_robber = bool(msg.get("friendly_robber", False))
+        focus = msg.get("insight_seat")
+        bots = [i for i, s in enumerate(self.seats) if s != "Human"]
+        if focus is not None:
+            self.insight_seat = int(focus) % 4
+        elif bots:
+            self.insight_seat = bots[0]
+        elif self.humans:
+            self.insight_seat = self.humans[0]
+        else:
+            self.insight_seat = 0
+        self.game = ce.Game(self.seed, self.friendly_robber, True)
         self.ctrl = [None if s == "Human" else models.controller(s, self.seed + i) for i, s in enumerate(self.seats)]
-        self.actions, self.log = [], []
+        self.actions, self.log, self.win_hist = [], [], []
         self.rid = time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
+        self._insight_token += 1
         await self.push()
+        self.schedule_insights()
         await self.run_npcs()
 
     def record(self, seat: int, a: int):
@@ -245,10 +351,22 @@ class Session:
         self.actions.append(a)
         self.record(seat, a)
         if g.is_over():
-            self.save()
+            self.save(finished=True)
+            self.schedule_insights(force=True)
 
-    def save(self):
-        d = {"seed": self.seed, "seats": self.seats, "actions": self.actions, "winner": self.game.winner(), "time": time.time()}
+    def save(self, finished: bool = True):
+        """Persist a finished game only. Abandoned sessions are not written."""
+        if not finished or self.game is None or not self.game.is_over():
+            return
+        d = {
+            "seed": self.seed,
+            "seats": self.seats,
+            "actions": self.actions,
+            "winner": self.game.winner(),
+            "time": time.time(),
+            "finished": True,
+            "friendly_robber": self.friendly_robber,
+        }
         (REPLAYS / f"{self.rid}.json").write_text(json.dumps(d))
 
     async def run_npcs(self):
@@ -260,33 +378,79 @@ class Session:
             await self.apply(int(a))
             info = getattr(c, "last_info", None)
             await self.push(search=info if isinstance(c, SearchController) else None)
+            self.schedule_insights(search=info if isinstance(c, SearchController) else None)
             if self.delay > 0:
                 await asyncio.sleep(self.delay)
 
+    def schedule_insights(self, search: dict | None = None, force: bool = False):
+        """Recompute insights off the main path, throttled. Do not cancel in-flight work."""
+        if self.game is None:
+            return
+        now = time.time()
+        if not force and now - self._last_insight_at < INSIGHT_MIN_INTERVAL and not self.game.is_over():
+            self._insight_dirty = True
+            if search is not None:
+                self._pending_search = search
+            return
+        if self._insight_task and not self._insight_task.done():
+            self._insight_dirty = True
+            if search is not None:
+                self._pending_search = search
+            return
+        self._insight_dirty = False
+        self._last_insight_at = now
+        self._insight_token += 1
+        token = self._insight_token
+        game = self.game.clone_game()
+        focus = self.insight_seat
+        seats = list(self.seats)
+        search_copy = search if search is not None else self._pending_search
+        self._pending_search = None
+
+        async def _job():
+            loop = asyncio.get_running_loop()
+            try:
+                data = await loop.run_in_executor(None, build_insights, game, focus, seats, search_copy)
+            except Exception as err:  # noqa: BLE001 — surface to client, keep game alive
+                data = {"error": str(err), "focus": focus, "estimate": True}
+            if token != self._insight_token or self.game is None:
+                return
+            await self.ws.send_text(json.dumps({"type": "insights", "insights": data}))
+            if self._insight_dirty:
+                self._insight_dirty = False
+                # Refresh once more after the board moved during the previous job.
+                self.schedule_insights(force=True)
+
+        self._insight_task = asyncio.create_task(_job())
+
     async def push(self, search: dict | None = None):
         g = self.game
-        v = self.viewer()
+        viewers = self.viewers()
         acting = g.acting_seat()
-        hud_seat = v if v is not None else acting
+        hud_seat = self.humans[0] if self.humans else acting
         o = g.observe(hud_seat)
         win = models.win_probs(o, np.array([hud_seat]))[0].tolist()
         if g.is_over() and g.winner() is not None:
             win = [1.0 if s == g.winner() else 0.0 for s in range(4)]
+        self.win_hist.append(win)
         human_turn = self.ctrl[acting] is None and not g.is_over()
         msg = {
             "type": "state",
-            "state": public_state(g, v if self.humans else None),
+            "state": public_state(g, viewers),
             "seats": self.seats,
             "acting": acting,
             "human_turn": human_turn,
             "legal": g.legal_actions() if human_turn else [],
             "hud": {"win": win, "from_seat": hud_seat},
+            "win_hist": self.win_hist[-200:],
             "hints": models.hints(g, acting) if human_turn and self.show_hints else [],
             "log": self.log[-60:],
             "over": g.is_over(),
             "winner": g.winner(),
             "replay_id": self.rid,
             "search": search,
+            "insight_seat": self.insight_seat,
+            "seed": self.seed,
         }
         await self.ws.send_text(json.dumps(msg))
 
@@ -302,9 +466,13 @@ class Session:
                 return
             await self.apply(a)
             await self.push()
+            self.schedule_insights()
             await self.run_npcs()
         elif t == "speed":
             self.delay = float(msg.get("delay", self.delay))
+        elif t == "insight_seat" and self.game is not None:
+            self.insight_seat = int(msg.get("seat", self.insight_seat)) % 4
+            self.schedule_insights(force=True)
 
 
 @app.websocket("/ws/game")
@@ -317,10 +485,15 @@ async def ws_game(ws: WebSocket):
             try:
                 await s.handle(msg)
             except ValueError as err:
-                await ws.send_text(json.dumps({"type": "error", "message": str(err)}))
+                await self_safe_error(ws, str(err))
     except WebSocketDisconnect:
-        if s.game is not None and s.actions and not s.game.is_over():
-            s.save()
+        # Do not save unfinished / abandoned games as replays.
+        if s._insight_task and not s._insight_task.done():
+            s._insight_task.cancel()
+
+
+async def self_safe_error(ws: WebSocket, message: str):
+    await ws.send_text(json.dumps({"type": "error", "message": message}))
 
 
 DIST = ROOT / "web" / "dist"

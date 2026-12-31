@@ -73,45 +73,45 @@ pub fn is_domestic_action(action: usize) -> bool {
 
 pub fn describe(action: usize) -> String {
     match action {
-        a if a < A_CITY => format!("settlement@{}", a - A_SETTLE),
-        a if a < A_ROAD => format!("city@{}", a - A_CITY),
-        a if a < A_ROBBER => format!("road@{}", a - A_ROAD),
-        a if a < A_STEAL => format!("robber@{}", a - A_ROBBER),
-        a if a < A_DISCARD => format!("steal+{}", a - A_STEAL + 1),
-        a if a < A_TRADE => format!("discard {}", RES_NAMES[a - A_DISCARD]),
+        a if a < A_CITY => "builds a settlement".into(),
+        a if a < A_ROAD => "upgrades to a city".into(),
+        a if a < A_ROBBER => "builds a road".into(),
+        a if a < A_STEAL => "moves the robber".into(),
+        a if a < A_DISCARD => format!("steals from seat {}", (a - A_STEAL + 1)),
+        a if a < A_TRADE => format!("discards {}", RES_NAMES[a - A_DISCARD]),
         a if a < A_BUY_DEV => {
             let (g, t) = trade_parts(a);
-            format!("trade {}->{}", RES_NAMES[g], RES_NAMES[t])
+            format!("bank trades {} for {}", RES_NAMES[g], RES_NAMES[t])
         }
-        A_BUY_DEV => "buy dev".into(),
-        A_KNIGHT => "play knight".into(),
-        A_PLAY_ROAD_BUILDING => "play road building".into(),
-        A_PLAY_YEAR_OF_PLENTY => "play year of plenty".into(),
-        A_PLAY_MONOPOLY => "play monopoly".into(),
-        a if a < A_ROLL => format!("choose {}", RES_NAMES[a - A_CHOOSE]),
-        A_ROLL => "roll".into(),
-        A_END_TURN => "end turn".into(),
-        A_DOMESTIC => "domestic trade".into(),
-        A_TRADE_CANCEL => "cancel trade".into(),
-        A_TRADE_SUBMIT => "submit trade".into(),
-        A_TRADE_ACCEPT => "accept trade".into(),
-        A_TRADE_REJECT => "reject trade".into(),
+        A_BUY_DEV => "buys a development card".into(),
+        A_KNIGHT => "plays a knight".into(),
+        A_PLAY_ROAD_BUILDING => "plays Road Building".into(),
+        A_PLAY_YEAR_OF_PLENTY => "plays Year of Plenty".into(),
+        A_PLAY_MONOPOLY => "plays Monopoly".into(),
+        a if a < A_ROLL => format!("takes {}", RES_NAMES[a - A_CHOOSE]),
+        A_ROLL => "rolls the dice".into(),
+        A_END_TURN => "ends the turn".into(),
+        A_DOMESTIC => "opens a player trade".into(),
+        A_TRADE_CANCEL => "cancels the trade".into(),
+        A_TRADE_SUBMIT => "submits a trade offer".into(),
+        A_TRADE_ACCEPT => "accepts the trade".into(),
+        A_TRADE_REJECT => "rejects the trade".into(),
         a if (A_TRADE_CONFIRM..A_TRADE_GIVE_INC).contains(&a) => {
-            format!("confirm trade +{}", a - A_TRADE_CONFIRM + 1)
+            format!("completes trade with relative seat {}", a - A_TRADE_CONFIRM + 1)
         }
         a if (A_TRADE_GIVE_INC..A_TRADE_GIVE_DEC).contains(&a) => {
-            format!("offer +give {}", RES_NAMES[a - A_TRADE_GIVE_INC])
+            format!("adds {} to give", RES_NAMES[a - A_TRADE_GIVE_INC])
         }
         a if (A_TRADE_GIVE_DEC..A_TRADE_WANT_INC).contains(&a) => {
-            format!("offer -give {}", RES_NAMES[a - A_TRADE_GIVE_DEC])
+            format!("removes {} from give", RES_NAMES[a - A_TRADE_GIVE_DEC])
         }
         a if (A_TRADE_WANT_INC..A_TRADE_WANT_DEC).contains(&a) => {
-            format!("offer +want {}", RES_NAMES[a - A_TRADE_WANT_INC])
+            format!("adds {} to want", RES_NAMES[a - A_TRADE_WANT_INC])
         }
         a if (A_TRADE_WANT_DEC..NUM_TOTAL_ACTIONS).contains(&a) => {
-            format!("offer -want {}", RES_NAMES[a - A_TRADE_WANT_DEC])
+            format!("removes {} from want", RES_NAMES[a - A_TRADE_WANT_DEC])
         }
-        _ => format!("invalid({action})"),
+        _ => format!("invalid action ({action})"),
     }
 }
 

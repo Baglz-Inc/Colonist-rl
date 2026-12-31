@@ -6,6 +6,7 @@ export interface Meta {
   medium: string
   model: string | null
   constants: Constants
+  insight_samples?: number
   topology: {
     tile_xy: [number, number][]
     vertex_xy: [number, number][]
@@ -83,6 +84,43 @@ export interface SearchInfo {
   candidates: [number, string, number, number][]
   ms: number
   leaves: number
+  root_value?: number[]
+}
+
+export interface ExitMix {
+  settlements: number
+  cities: number
+  longest_road: number
+  largest_army: number
+  vp_cards: number
+}
+
+export interface Insights {
+  focus: number
+  source: string
+  model_loaded: boolean
+  method: string
+  samples: number
+  ms: number
+  estimate: boolean
+  rollout: {
+    win_rate: number[]
+    longest_road_rate: number[]
+    largest_army_rate: number[]
+    expected_turns_to_win: (number | null)[]
+    exit: ExitMix[]
+    no_winner_rate: number
+  }
+  net_win: number[] | null
+  top_moves: Hint[]
+  search: SearchInfo | null
+  production: number[][]
+  ports: string[]
+  resource_priority: number[]
+  valued_resource: string
+  plan: { kind: string; action: number; label: string; value: number; cost: number[] } | null
+  seats: string[]
+  error?: string
 }
 
 export interface StateMsg {
@@ -93,12 +131,15 @@ export interface StateMsg {
   human_turn: boolean
   legal: number[]
   hud: { win: number[]; from_seat: number }
+  win_hist?: number[][]
   hints: Hint[]
   log: LogEntry[]
   over: boolean
   winner: number | null
   replay_id: string
   search: SearchInfo | null
+  insight_seat: number
+  seed: number
 }
 
 export interface Frame {
@@ -109,7 +150,9 @@ export interface Frame {
   hud: number[]
 }
 
-export const RES = ['wood', 'brick', 'sheep', 'wheat', 'ore']
-export const DEV = ['knight', 'VP', 'road building', 'year of plenty', 'monopoly']
-export const SEAT_COLORS = ['#d33c3c', '#2f6fd6', '#e8902a', '#3a9e5a']
-export const TILE_COLORS = ['#2f7d32', '#b5532c', '#9ccc65', '#f2c744', '#8d8d99', '#d8c79a']
+export const RES = ['wood', 'brick', 'sheep', 'wheat', 'ore'] as const
+export const DEV = ['knight', 'VP', 'road building', 'year of plenty', 'monopoly'] as const
+export const SEAT_COLORS = ['#c23b2a', '#1f5fbf', '#d4891a', '#2a8f4e']
+export const SEAT_NAMES = ['Red', 'Blue', 'Orange', 'Green']
+export const TILE_COLORS = ['#2f7a38', '#a34a28', '#8fbf4a', '#e0b83a', '#7a7f88', '#cbb89a']
+export const RES_COLORS = ['#3d8b48', '#c45c38', '#9ccc65', '#f0c93a', '#90a4ae']

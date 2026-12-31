@@ -1,21 +1,24 @@
 # Colonist RL
 
-**Play Catan in the browser against heuristic and RL-trained bots — backed by a Rust rules engine.**
+**Play Catan in the browser against heuristic and RL-trained bots. The rules engine is in Rust.**
 
 ![Colonist RL web app](docs/web-app.png)
 
-A full stack for 4-player base Colonist rules: a fast Rust simulator, strategy bots, imitation + PPO training, and a React UI with win-chance display, look-ahead search, and player-to-player trading.
+This project is a full stack for 4-player base Colonist rules. It has a fast Rust simulator, strategy bots, imitation and PPO training, and a React UI. The UI shows win chance, look-ahead search, player-to-player trading, and live agent insights.
 
 ## Features
 
 - **Rules engine** — setup, dice, robber, builds, development cards, Longest Road / Largest Army, bank and harbor trades (4:1 / 3:1 / 2:1), and domestic player-to-player trades (propose, accept / reject / counter, confirm).
-- **Hidden information** — card tracker and determinization for search, so look-ahead respects what each seat can see.
-- **Bot tiers** — Easy, Medium (tuned Balanced), Hard (trained policy), Grandmaster (Hard + determinized look-ahead).
+- **Hidden information** — card tracker and determinization for search. Look-ahead uses only what each seat can see. Multi-human seats on one socket do not show bot hands.
+- **Bot tiers** — Easy, Medium (tuned Balanced), Hard (trained policy), Grandmaster (Hard + determinized look-ahead). Without a model file, Hard and Grandmaster use Medium.
 - **RL pipeline** — imitation on bot games, masked PPO with a privileged critic, value refit, ONNX export.
-- **Web app** — human vs bots, trade panel, move hints, win-chance bar and graph, replay viewer.
+- **Web app** — human vs bots, resource and development cards, dice display, readable game log, trade panel, lobby options (seed, friendly robber, bot speed), game-over screen, and replay viewer.
+- **Agent insights** — live panel for any seat: value-head win chance over time, policy top moves (and Grandmaster search scores), Monte Carlo estimates for win / Longest Road / Largest Army / turns to win / exit VP mix, expected production, ports, and heuristic resource priority. Figures are labeled as estimates. Rollouts run in Rust off the main loop.
 - **CI** — GitHub Actions runs Rust tests, Python tests (uv + maturin), and web lint/build.
 
-![Player trade panel](docs/trade-panel.png)
+![Agent insights panel](docs/insights-panel.png)
+
+![Lobby with seed and bot options](docs/lobby.png)
 
 ## Results
 
@@ -68,12 +71,12 @@ Build the CLI with `cargo build --release -p catan-cli` (do not `cargo build` th
 
 ```text
                  ┌──────────────── web/ (React + Vite) ────────────────┐
-                 │  board · trade panel · win chance · replays         │
+                 │  board · trade · insights · win chance · replays    │
                  └──────────────────────┬──────────────────────────────┘
                                         │  /ws/game  /api/*
                  ┌──────────────────────▼──────────────────────────────┐
                  │     python/colonist_rl/server  (FastAPI)            │
-                 │  tiers · NetController · SearchController           │
+                 │  tiers · insights · NetController · SearchController│
                  └──────────┬───────────────────────────┬──────────────┘
         PyO3 bindings       │                           │  train / eval
                  ┌──────────▼──────────┐     ┌──────────▼──────────────┐
@@ -85,7 +88,7 @@ Build the CLI with `cargo build --release -p catan-cli` (do not `cargo build` th
          ▼                  ▼                  ▼
   catan-core          catan-bots           catan-cli
   rules · obs         heuristics           tournaments
-  trades · tracker    look-ahead           experiments
+  trades · tracker    look-ahead · MC      experiments
 ```
 
 | Part | Path | Role |
@@ -164,7 +167,9 @@ The server loads the first model it finds: `models/hard.pt`, `runs/ppo/final.pt`
 ## Limitations and roadmap
 
 - The network does not propose domestic trades yet (trade actions are outside the 239 policy head). Retrain with trading in the head for end-to-end RL trading.
-- Grandmaster rollouts finish turns with the Medium bot, not the network.
+- Grandmaster look-ahead finishes turns with the Medium bot, not the network.
+- Agent insights for Longest Road / Largest Army / exit mix use heuristic Monte Carlo rollouts. They do not use the trained net for the playout policy. Auxiliary heads (LR / LA / resource value) would need retraining to replace those estimates.
+- Without `models/hard.pt` (or another candidate path), Hard and Grandmaster use Medium. Win-chance bars stay flat at 25% when no model is loaded.
 - Training runs here are short laptop runs; longer runs should strengthen the agent.
 - Training `VecEnv` keeps `player_trade` off so imitation / PPO masks stay inside 239 actions.
 - The optional 43k Colonist dataset is not in the repo; see `python/colonist_rl/data/` for the validator.

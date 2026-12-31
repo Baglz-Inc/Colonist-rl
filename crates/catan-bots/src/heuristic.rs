@@ -24,6 +24,16 @@ struct Candidate {
     action: usize,
 }
 
+/// Highest-value build or buy intent from the heuristic.
+#[derive(Clone, Debug)]
+pub struct PlanHint {
+    pub kind: &'static str,
+    pub action: usize,
+    pub label: String,
+    pub value: f32,
+    pub cost: [u8; 5],
+}
+
 pub struct Ctx<'a> {
     pub g: &'a Game,
     pub me: usize,
@@ -392,8 +402,26 @@ impl<'a> Ctx<'a> {
         A_END_TURN
     }
 
-    fn res_value(&self, r: usize) -> f32 {
+    pub fn res_value(&self, r: usize) -> f32 {
         self.p.res_weight[r] * (1.0 + 0.35 * self.scarcity[r])
+    }
+
+    /// Highest-value build or buy intent in the main phase, if any.
+    pub fn top_plan(&self) -> Option<PlanHint> {
+        let c = self.candidates().into_iter().next()?;
+        let kind = match c.kind {
+            Kind::City => "city",
+            Kind::Settlement => "settlement",
+            Kind::Road => "road",
+            Kind::Dev => "dev",
+        };
+        Some(PlanHint {
+            kind,
+            action: c.action,
+            label: describe(c.action),
+            value: c.value,
+            cost: c.cost,
+        })
     }
 
     fn bag_value(&self, bag: &[u8; 5]) -> f32 {

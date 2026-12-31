@@ -1,3 +1,4 @@
+use catan_bots::insights::{self, InsightConfig};
 use catan_bots::params::{self, Params};
 use catan_bots::search::{self, SearchConfig};
 use catan_bots::Bot;
@@ -692,6 +693,80 @@ impl PyGame {
         )?;
         d.set_item("over", leaves.iter().map(|l| l.game.is_over()).collect::<Vec<_>>().into_pyarray_bound(py))?;
         Ok(d)
+    }
+
+    /// Monte Carlo end-game estimates from `observer`'s determinized view.
+    #[pyo3(signature = (observer, samples=48, seed=1, rollout_bot="Balanced", tuned_dir=None))]
+    fn insight_rollouts(
+        &self,
+        py: Python<'_>,
+        observer: usize,
+        samples: usize,
+        seed: u64,
+        rollout_bot: &str,
+        tuned_dir: Option<String>,
+    ) -> PyResult<String> {
+        if observer >= 4 {
+            return Err(PyValueError::new_err("observer must be 0..3"));
+        }
+        let bot = parse_bot(rollout_bot, tuned_dir.as_deref())?;
+        let cfg = InsightConfig { samples: samples.max(1).min(256), seed };
+        let report = py.allow_threads(|| insights::analyze(&self.g, observer, &bot, &cfg));
+        serde_json::to_string(&report).map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    /// Expected resource income per dice roll for each seat (robber blocks the tile).
+    fn expected_production(&self) -> Vec<Vec<f32>> {
+        insights::expected_production(&self.g).into_iter().map(|row| row.to_vec()).collect()
+    }
+
+    /// Port access flags per seat: indices 0..4 are 2:1 harbors, 5 is the 3:1 harbor.
+    fn port_access(&self) -> Vec<Vec<bool>> {
+        insights::port_access(&self.g).into_iter().map(|row| row.to_vec()).collect()
+    }
+
+    /// Heuristic resource priority scores for `seat`.
+    #[pyo3(signature = (seat, bot="Balanced", tuned_dir=None))]
+    fn resource_priority(&self, seat: usize, bot: &str, tuned_dir: Option<String>) -> PyResult<Vec<f32>> {
+        if seat >= 4 {
+            return Err(PyValueError::new_err("seat must be 0..3"));
+        }
+        let b = parse_bot(bot, tuned_dir.as_deref())?;
+        let params = match &b {
+            Bot::Heuristic(p) => p.clone(),
+            Bot::Easy => params::by_name("Balanced").unwrap_or_else(params::balanced),
+            Bot::Adaptive(opts) => opts.first().cloned().unwrap_or_else(params::balanced),
+            Bot::Random => params::balanced(),
+        };
+        Ok(insights::resource_priority(&self.g, seat, &params).to_vec())
+    }
+
+    /// Heuristic next-build plan for `seat` as JSON, or None.
+    #[pyo3(signature = (seat, bot="Balanced", tuned_dir=None))]
+    fn plan_hint(&self, seat: usize, bot: &str, tuned_dir: Option<String>) -> PyResult<Option<String>> {
+        if seat >= 4 {
+            return Err(PyValueError::new_err("seat must be 0..3"));
+        }
+        let b = parse_bot(bot, tuned_dir.as_deref())?;
+        let params = match &b {
+            Bot::Heuristic(p) => p.clone(),
+            Bot::Easy => params::by_name("Balanced").unwrap_or_else(params::balanced),
+            Bot::Adaptive(opts) => opts.first().cloned().unwrap_or_else(params::balanced),
+            Bot::Random => params::balanced(),
+        };
+        match insights::plan_hint(&self.g, seat, &params) {
+            Some(p) => Ok(Some(
+                serde_json::json!({
+                    "kind": p.kind,
+                    "action": p.action,
+                    "label": p.label,
+                    "value": p.value,
+                    "cost": p.cost,
+                })
+                .to_string(),
+            )),
+            None => Ok(None),
+        }
     }
 }
 
