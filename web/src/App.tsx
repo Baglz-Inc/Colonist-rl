@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 import { Board } from './Board'
-import type { Frame, Meta, StateMsg } from './types'
-import { DEV, RES, SEAT_COLORS } from './types'
+import type { Frame, Insights, Meta, StateMsg } from './types'
+import { DEV, RES, RES_COLORS, SEAT_COLORS, SEAT_NAMES } from './types'
 
 type View = 'lobby' | 'game' | 'replays'
 
@@ -12,94 +12,177 @@ export default function App() {
   const [seats, setSeats] = useState(['Human', 'Hard', 'Medium', 'Easy'])
   const [hints, setHints] = useState(true)
   const [delay, setDelay] = useState(0.35)
+  const [seed, setSeed] = useState('')
+  const [friendly, setFriendly] = useState(false)
   const [msg, setMsg] = useState<StateMsg | null>(null)
+  const [insights, setInsights] = useState<Insights | null>(null)
   const [winHist, setWinHist] = useState<number[][]>([])
   const [error, setError] = useState('')
+  const [dismissOver, setDismissOver] = useState(false)
   const ws = useRef<WebSocket | null>(null)
 
   useEffect(() => {
-    fetch('/api/meta').then((r) => r.json()).then(setMeta).catch(() => setError('server not reachable on /api'))
+    fetch('/api/meta').then((r) => r.json()).then(setMeta).catch(() => setError('Server not reachable on /api'))
   }, [])
 
   const start = () => {
     ws.current?.close()
+    setDismissOver(false)
+    setInsights(null)
     const proto = location.protocol === 'https:' ? 'wss' : 'ws'
     const sock = new WebSocket(`${proto}://${location.host}/ws/game`)
-    sock.onopen = () => sock.send(JSON.stringify({ type: 'new', seats, hints, delay }))
+    const payload: Record<string, unknown> = { type: 'new', seats, hints, delay, friendly_robber: friendly }
+    if (seed.trim() !== '') payload.seed = Number(seed)
+    const botSeat = seats.findIndex((s) => s !== 'Human')
+    if (botSeat >= 0) payload.insight_seat = botSeat
+    sock.onopen = () => sock.send(JSON.stringify(payload))
     setWinHist([])
     sock.onmessage = (ev) => {
       const m = JSON.parse(ev.data)
       if (m.type === 'state') {
         setMsg(m)
-        setWinHist((h) => [...h, m.hud.win])
+        if (m.win_hist?.length) setWinHist(m.win_hist)
+        else setWinHist((h) => [...h, m.hud.win])
+      } else if (m.type === 'insights') {
+        setInsights(m.insights)
       } else if (m.type === 'error') setError(m.message)
     }
     ws.current = sock
     setView('game')
   }
+
   const act = (a: number) => {
     setError('')
     ws.current?.send(JSON.stringify({ type: 'act', action: a }))
   }
 
-  if (!meta) return <div className="app"><h1>Colonist RL</h1><p>{error || 'Loading…'}</p></div>
+  const setInsightSeat = (seat: number) => {
+    ws.current?.send(JSON.stringify({ type: 'insight_seat', seat }))
+  }
+
+  if (!meta) {
+    return (
+      <div className="app">
+        <div className="brand"><h1>Colonist RL</h1><span className="tag">{error || 'Loading…'}</span></div>
+      </div>
+    )
+  }
 
   return (
     <div className="app">
-      <header>
-        <h1>Colonist RL</h1>
+      <header className="topbar">
+        <div className="brand">
+          <h1>Colonist RL</h1>
+          <span className="tag">Catan vs heuristic and trained bots</span>
+        </div>
         <nav>
           <button className={view === 'lobby' ? 'on' : ''} onClick={() => setView('lobby')}>New game</button>
           {msg && <button className={view === 'game' ? 'on' : ''} onClick={() => setView('game')}>Current game</button>}
           <button className={view === 'replays' ? 'on' : ''} onClick={() => setView('replays')}>Replays</button>
         </nav>
-        <span className="model">model: {meta.model ?? 'none (Hard and Grandmaster use the Medium bot)'}</span>
+        <span className="model-chip">model: {meta.model ?? 'none — Hard / Grandmaster use Medium'}</span>
       </header>
       {view === 'lobby' && (
-        <Lobby meta={meta} seats={seats} setSeats={setSeats} hints={hints} setHints={setHints} delay={delay} setDelay={setDelay} start={start} />
+        <Lobby
+          meta={meta}
+          seats={seats}
+          setSeats={setSeats}
+          hints={hints}
+          setHints={setHints}
+          delay={delay}
+          setDelay={setDelay}
+          seed={seed}
+          setSeed={setSeed}
+          friendly={friendly}
+          setFriendly={setFriendly}
+          start={start}
+        />
       )}
-      {view === 'game' && msg && <GameView meta={meta} msg={msg} act={act} error={error} winHist={winHist} />}
+      {view === 'game' && msg && (
+        <GameView
+          meta={meta}
+          msg={msg}
+          act={act}
+          error={error}
+          winHist={winHist}
+          insights={insights}
+          setInsightSeat={setInsightSeat}
+          dismissOver={dismissOver}
+          setDismissOver={setDismissOver}
+          onLobby={() => setView('lobby')}
+          onRematch={start}
+        />
+      )}
       {view === 'replays' && <Replays meta={meta} />}
     </div>
   )
 }
 
 function Lobby(p: {
-  meta: Meta; seats: string[]; setSeats: (s: string[]) => void; hints: boolean; setHints: (b: boolean) => void
-  delay: number; setDelay: (d: number) => void; start: () => void
+  meta: Meta
+  seats: string[]
+  setSeats: (s: string[]) => void
+  hints: boolean
+  setHints: (b: boolean) => void
+  delay: number
+  setDelay: (d: number) => void
+  seed: string
+  setSeed: (s: string) => void
+  friendly: boolean
+  setFriendly: (b: boolean) => void
+  start: () => void
 }) {
-  const options = Array.from(new Set(['Human', ...p.meta.tiers, ...p.meta.bots.filter((b) => !['Random'].includes(b))]))
+  const options = Array.from(new Set(['Human', ...p.meta.tiers, ...p.meta.bots.filter((b) => b !== 'Random')]))
   return (
     <section className="lobby">
-      <h2>Seats</h2>
-      <p>Seat 1 plays first. Medium is the tuned {p.meta.medium} bot. Hard is the trained network. Grandmaster adds look-ahead search.</p>
-      {p.seats.map((s, i) => (
-        <label key={i} className="seat-pick">
-          <span className="dot" style={{ background: SEAT_COLORS[i] }} /> Seat {i + 1}
-          <select value={s} onChange={(e) => p.setSeats(p.seats.map((x, j) => (j === i ? e.target.value : x)))}>
-            {options.map((o) => <option key={o}>{o}</option>)}
-          </select>
+      <h2>Set up a game</h2>
+      <p>
+        Seat 1 plays first. Medium is the tuned {p.meta.medium} bot. Hard is the trained network.
+        Grandmaster adds look-ahead search. Without a model file, Hard and Grandmaster use Medium.
+      </p>
+      <div className="seat-grid">
+        {p.seats.map((s, i) => (
+          <label key={i} className="seat-pick">
+            <span><span className="dot" style={{ background: SEAT_COLORS[i] }} />{SEAT_NAMES[i]}</span>
+            <select value={s} onChange={(e) => p.setSeats(p.seats.map((x, j) => (j === i ? e.target.value : x)))}>
+              {options.map((o) => <option key={o}>{o}</option>)}
+            </select>
+          </label>
+        ))}
+      </div>
+      <div className="lobby-options">
+        <label>Seed (empty = random)
+          <input type="text" inputMode="numeric" value={p.seed} onChange={(e) => p.setSeed(e.target.value)} placeholder="optional" />
         </label>
-      ))}
-      <label><input type="checkbox" checked={p.hints} onChange={(e) => p.setHints(e.target.checked)} /> Show top-3 move hints</label>
-      <label>NPC delay (s) <input type="number" step={0.05} min={0} value={p.delay} onChange={(e) => p.setDelay(+e.target.value)} /></label>
-      <button className="primary" onClick={p.start}>Start</button>
+        <label>Bot speed (seconds)
+          <input type="number" step={0.05} min={0} value={p.delay} onChange={(e) => p.setDelay(+e.target.value)} />
+        </label>
+        <label className="check">
+          <input type="checkbox" checked={p.hints} onChange={(e) => p.setHints(e.target.checked)} />
+          Show top move hints
+        </label>
+        <label className="check">
+          <input type="checkbox" checked={p.friendly} onChange={(e) => p.setFriendly(e.target.checked)} />
+          Friendly robber
+        </label>
+      </div>
+      <button className="primary" onClick={p.start}>Start game</button>
     </section>
   )
 }
 
 function WinGraph({ series, seats }: { series: number[][]; seats: string[] }) {
   const w = 420
-  const h = 88
+  const h = 72
   const n = Math.max(series.length, 2)
   const x = (i: number) => (i / (n - 1)) * w
   const y = (p: number) => h - 4 - p * (h - 8)
   return (
     <svg className="wingraph" viewBox={`0 0 ${w} ${h}`} role="img" aria-label="Win chance over the game">
-      <line x1={0} y1={y(0.25)} x2={w} y2={y(0.25)} stroke="#ccc" strokeDasharray="4 3" />
+      <line x1={0} y1={y(0.25)} x2={w} y2={y(0.25)} stroke="#b8aa96" strokeDasharray="4 3" />
       {seats.map((_, s) => {
         const d = series.map((row, i) => `${i === 0 ? 'M' : 'L'}${x(i).toFixed(1)},${y(row[s] ?? 0.25).toFixed(1)}`).join(' ')
-        return <path key={s} d={d} fill="none" stroke={SEAT_COLORS[s]} strokeWidth={2} />
+        return <path key={s} d={d} fill="none" stroke={SEAT_COLORS[s]} strokeWidth={2.2} />
       })}
     </svg>
   )
@@ -117,16 +200,43 @@ function WinBar({ win, seats }: { win: number[]; seats: string[] }) {
   )
 }
 
+function ResourceCards({ hand }: { hand: number[] }) {
+  return (
+    <div className="hand">
+      {hand.map((n, r) => n > 0 && (
+        <span key={r} className={`rcard r${r}`} title={RES[r]}>{RES[r].slice(0, 1).toUpperCase()}{n > 1 ? n : ''}</span>
+      ))}
+    </div>
+  )
+}
+
+function DevCards({ hand }: { hand: number[] }) {
+  return (
+    <div className="hand">
+      {hand.map((n, d) => n > 0 && (
+        <span key={d} className="dcard" title={DEV[d]}>{DEV[d]}{n > 1 ? ` ×${n}` : ''}</span>
+      ))}
+    </div>
+  )
+}
+
 function Players({ state, seats, acting }: { state: Frame['state']; seats: string[]; acting: number }) {
   return (
     <div className="players">
       {state.players.map((pl, i) => (
         <div key={i} className={`player ${i === acting ? 'acting' : ''}`} style={{ borderColor: SEAT_COLORS[i] }}>
-          <div className="pname"><span className="dot" style={{ background: SEAT_COLORS[i] }} />{seats[i]}</div>
-          <div>VP {pl.vp ?? pl.public_vp}{pl.vp == null ? '+?' : ''} · cards {pl.cards} · dev {pl.dev_cards}</div>
-          <div>knights {pl.knights} · road {pl.road_len}{state.longest_road === i ? ' · LR' : ''}{state.largest_army === i ? ' · LA' : ''}</div>
-          {pl.hand && <div className="hand">{pl.hand.map((n, r) => n > 0 && <span key={r} className={`res r${r}`}>{RES[r]} {n}</span>)}</div>}
-          {pl.dev_hand && pl.dev_cards > 0 && <div className="hand">{pl.dev_hand.map((n, d) => n > 0 && <span key={d} className="dev">{DEV[d]} {n}</span>)}</div>}
+          <div className="pname">
+            <span><span className="dot" style={{ background: SEAT_COLORS[i] }} />{SEAT_NAMES[i]}</span>
+            <span className="tier">{seats[i]}</span>
+          </div>
+          <div className="pstats">
+            VP {pl.vp ?? pl.public_vp}{pl.vp == null ? '?' : ''} · cards {pl.cards} · dev {pl.dev_cards}
+            {state.longest_road === i && <span className="badge">LR</span>}
+            {state.largest_army === i && <span className="badge la">LA</span>}
+          </div>
+          <div className="pstats">knights {pl.knights} · road {pl.road_len}</div>
+          {pl.hand && <ResourceCards hand={pl.hand} />}
+          {pl.dev_hand && pl.dev_cards > 0 && <DevCards hand={pl.dev_hand} />}
         </div>
       ))}
     </div>
@@ -152,7 +262,7 @@ function TradePanel({ meta, msg, act }: { meta: Meta; msg: StateMsg; act: (a: nu
       {phase === 'Main' && btn(C.A_DOMESTIC, 'Propose trade')}
       {dom && (phase === 'TradeRespond' || phase === 'TradeConfirm') && (
         <div className="trade-offer">
-          Seat {dom.proposer + 1} offers {bagLabel(dom.offer_give)} for {bagLabel(dom.offer_want)}
+          {SEAT_NAMES[dom.proposer]} offers {bagLabel(dom.offer_give)} for {bagLabel(dom.offer_want)}
           <div className="trade-replies">
             {dom.replies.map((r, i) => (
               i === dom.proposer ? null : (
@@ -220,16 +330,16 @@ function ActionPanel({ meta, msg, act }: { meta: Meta; msg: StateMsg; act: (a: n
   const chooseLabel = phase === 'Monopoly' ? 'monopoly' : 'take'
   const inDomestic = phase === 'TradeCompose' || phase === 'TradeRespond' || phase === 'TradeConfirm'
   return (
-    <div className="actions">
+    <div className="actions panel">
       <div className="phase">Your move · {phase}{phase === 'Discard' ? ` (${msg.state.discard_left[seat]} left)` : ''}</div>
       {!inDomestic && (
         <div className="row">
           {btn(C.A_ROLL, 'Roll dice')}
-          {btn(C.A_BUY_DEV, 'Buy dev card')}
+          {btn(C.A_BUY_DEV, 'Buy development card')}
           {btn(C.A_KNIGHT, 'Play knight')}
-          {btn(C.A_PLAY_ROAD_BUILDING, 'Play road building')}
-          {btn(C.A_PLAY_YEAR_OF_PLENTY, 'Play year of plenty')}
-          {btn(C.A_PLAY_MONOPOLY, 'Play monopoly')}
+          {btn(C.A_PLAY_ROAD_BUILDING, 'Play Road Building')}
+          {btn(C.A_PLAY_YEAR_OF_PLENTY, 'Play Year of Plenty')}
+          {btn(C.A_PLAY_MONOPOLY, 'Play Monopoly')}
           {btn(C.A_END_TURN, 'End turn')}
         </div>
       )}
@@ -241,7 +351,7 @@ function ActionPanel({ meta, msg, act }: { meta: Meta; msg: StateMsg; act: (a: n
         <div className="row">Choose: {range(C.A_CHOOSE, C.A_ROLL).map((a) => btn(a, `${chooseLabel} ${RES[a - C.A_CHOOSE]}`))}</div>
       )}
       {range(C.A_STEAL, C.A_DISCARD).length > 0 && (
-        <div className="row">Steal from: {range(C.A_STEAL, C.A_DISCARD).map((a) => btn(a, msg.seats[(seat + a - C.A_STEAL + 1) % 4] + ` (seat ${((seat + a - C.A_STEAL + 1) % 4) + 1})`))}</div>
+        <div className="row">Steal from: {range(C.A_STEAL, C.A_DISCARD).map((a) => btn(a, SEAT_NAMES[(seat + a - C.A_STEAL + 1) % 4]))}</div>
       )}
       {trades.length > 0 && (
         <div className="row trades">Bank trade: {trades.map((a) => {
@@ -255,45 +365,14 @@ function ActionPanel({ meta, msg, act }: { meta: Meta; msg: StateMsg; act: (a: n
   )
 }
 
-function GameView({ meta, msg, act, error, winHist }: { meta: Meta; msg: StateMsg; act: (a: number) => void; error: string; winHist: number[][] }) {
-  const legal = useMemo(() => new Set(msg.legal), [msg.legal])
-  const st = msg.state
+function Dice({ roll }: { roll: [number, number] | null }) {
+  if (!roll) return <span className="dice"><span className="die">?</span><span className="die">?</span></span>
   return (
-    <div className="game">
-      <div className="left">
-        <WinBar win={msg.hud.win} seats={msg.seats} />
-        <WinGraph series={winHist.length ? winHist : [msg.hud.win]} seats={msg.seats} />
-        <div className="hudnote">Win chance from the value network, using only what seat {msg.hud.from_seat + 1} can see. The dashed line is 25%.</div>
-        <Board meta={meta} state={st} legal={legal} onAction={act} />
-        <div className="status">
-          Turn {st.turn} · {msg.over ? `Game over: ${msg.seats[msg.winner ?? 0]} (seat ${(msg.winner ?? 0) + 1}) wins` : `${msg.seats[msg.acting]} to act`}
-          {st.last_roll && ` · last roll ${st.last_roll[0]}+${st.last_roll[1]}=${st.last_roll[0] + st.last_roll[1]}`}
-          {` · bank ${st.bank.join('/')} · dev deck ${st.dev_deck_left}`}
-        </div>
-      </div>
-      <div className="right">
-        <Players state={st} seats={msg.seats} acting={msg.acting} />
-        {msg.human_turn && <ActionPanel meta={meta} msg={msg} act={act} />}
-        {error && <div className="error">{error}</div>}
-        {msg.hints.length > 0 && (
-          <div className="hints">
-            <b>Network suggests</b>
-            {msg.hints.map((h) => (
-              <button key={h.action} onClick={() => act(h.action)}>{h.label} · {(h.prob * 100).toFixed(0)}%</button>
-            ))}
-          </div>
-        )}
-        {msg.search && (
-          <div className="search">
-            <b>Grandmaster search</b> ({msg.search.leaves} leaves, {msg.search.ms.toFixed(0)} ms)
-            {msg.search.candidates.map(([a, label, prior, value]) => (
-              <div key={a}>{label}: prior {(prior * 100).toFixed(0)}%, win {(value * 100).toFixed(1)}%</div>
-            ))}
-          </div>
-        )}
-        <Log entries={msg.log} seats={msg.seats} />
-      </div>
-    </div>
+    <span className="dice" key={`${roll[0]}-${roll[1]}-${roll[0] + roll[1]}`}>
+      <span className="die">{roll[0]}</span>
+      <span className="die">{roll[1]}</span>
+      <span>= {roll[0] + roll[1]}</span>
+    </span>
   )
 }
 
@@ -303,9 +382,246 @@ function Log({ entries, seats }: { entries: StateMsg['log']; seats: string[] }) 
   return (
     <div className="log" ref={ref}>
       {entries.map((e, i) => (
-        <div key={i}><span style={{ color: SEAT_COLORS[e.seat] }}>{seats[e.seat]}</span> {e.label}{e.roll ? ` (${e.roll[0] + e.roll[1]})` : ''}</div>
+        <div className="entry" key={i}>
+          <span style={{ color: SEAT_COLORS[e.seat], fontWeight: 700 }}>{seats[e.seat]}</span>
+          {' '}{e.label}{e.roll ? ` (${e.roll[0]}+${e.roll[1]}=${e.roll[0] + e.roll[1]})` : ''}
+        </div>
       ))}
     </div>
+  )
+}
+
+function pct(x: number) {
+  return `${(x * 100).toFixed(0)}%`
+}
+
+function InsightsPanel({
+  insights,
+  seats,
+  focus,
+  onFocus,
+  winHist,
+  hud,
+}: {
+  insights: Insights | null
+  seats: string[]
+  focus: number
+  onFocus: (s: number) => void
+  winHist: number[][]
+  hud: number[]
+}) {
+  return (
+    <aside className="panel insights">
+      <h3>Agent insights</h3>
+      <div className="insight-tabs">
+        {seats.map((_, i) => (
+          <button key={i} className={focus === i ? 'on' : ''} onClick={() => onFocus(i)}>
+            <span className="dot" style={{ background: SEAT_COLORS[i] }} />{SEAT_NAMES[i]}
+          </button>
+        ))}
+      </div>
+      <div className="insight-block">
+        <h4>Win chance (value head)</h4>
+        <WinBar win={hud} seats={seats} />
+        <WinGraph series={winHist.length ? winHist : [hud]} seats={seats} />
+        <div className="hudnote">Estimate from the value network when a model is loaded; otherwise flat 25%. Dashed line = 25%.</div>
+      </div>
+      {!insights && <div className="insight-method">Computing rollouts…</div>}
+      {insights?.error && <div className="error">{insights.error}</div>}
+      {insights && !insights.error && (
+        <>
+          <p className="insight-method">
+            {insights.method}. Sample size {insights.samples}. All figures below are estimates ({insights.ms.toFixed(0)} ms).
+            Source: {insights.source}{insights.model_loaded ? '' : ' (no model loaded)'}.
+          </p>
+          <div className="insight-block">
+            <h4>Rollout win / LR / LA</h4>
+            {seats.map((_, i) => (
+              <div key={i}>
+                <div className="rate-row">
+                  <span><span className="dot" style={{ background: SEAT_COLORS[i] }} />win</span>
+                  <div className="rate-bar"><span style={{ width: pct(insights.rollout.win_rate[i]), background: SEAT_COLORS[i] }} /></div>
+                  <span>{pct(insights.rollout.win_rate[i])}</span>
+                </div>
+                <div className="rate-row">
+                  <span>LR</span>
+                  <div className="rate-bar"><span style={{ width: pct(insights.rollout.longest_road_rate[i]), background: SEAT_COLORS[i] }} /></div>
+                  <span>{pct(insights.rollout.longest_road_rate[i])}</span>
+                </div>
+                <div className="rate-row">
+                  <span>LA</span>
+                  <div className="rate-bar"><span style={{ width: pct(insights.rollout.largest_army_rate[i]), background: SEAT_COLORS[i] }} /></div>
+                  <span>{pct(insights.rollout.largest_army_rate[i])}</span>
+                </div>
+              </div>
+            ))}
+            <div className="hudnote">
+              Expected turns to win (focus):{' '}
+              {insights.rollout.expected_turns_to_win[focus] == null
+                ? 'n/a (no wins in sample)'
+                : insights.rollout.expected_turns_to_win[focus]!.toFixed(1)}
+              {insights.rollout.no_winner_rate > 0 ? ` · no winner ${pct(insights.rollout.no_winner_rate)}` : ''}
+            </div>
+          </div>
+          <div className="insight-block">
+            <h4>Exit strategy (focus seat)</h4>
+            <div className="hudnote">Mean VP mix in rollouts where {SEAT_NAMES[focus]} wins.</div>
+            <div className="exit-grid">
+              <span>Settlements {insights.rollout.exit[focus].settlements.toFixed(1)}</span>
+              <span>Cities {insights.rollout.exit[focus].cities.toFixed(1)}</span>
+              <span>Longest Road {insights.rollout.exit[focus].longest_road.toFixed(1)}</span>
+              <span>Largest Army {insights.rollout.exit[focus].largest_army.toFixed(1)}</span>
+              <span>VP cards {insights.rollout.exit[focus].vp_cards.toFixed(1)}</span>
+            </div>
+            {insights.plan && (
+              <div className="hudnote" style={{ marginTop: 6 }}>
+                Heuristic plan: {insights.plan.label} ({insights.plan.kind})
+              </div>
+            )}
+          </div>
+          {(insights.top_moves.length > 0 || insights.search) && (
+            <div className="insight-block">
+              <h4>Policy / search</h4>
+              <div className="move-list">
+                {insights.search
+                  ? insights.search.candidates.map(([a, label, prior, value]) => (
+                      <div className="mv" key={a}>
+                        <span>{label}</span>
+                        <span>prior {pct(prior)} · leaf {pct(value)}</span>
+                      </div>
+                    ))
+                  : insights.top_moves.map((m) => (
+                      <div className="mv" key={m.action}>
+                        <span>{m.label}</span>
+                        <span>{pct(m.prob)}</span>
+                      </div>
+                    ))}
+              </div>
+              {insights.search && (
+                <div className="hudnote">{insights.search.leaves} leaves · {insights.search.ms.toFixed(0)} ms</div>
+              )}
+            </div>
+          )}
+          <div className="insight-block">
+            <h4>Production / ports</h4>
+            <div className="hudnote">
+              Expected income per roll (board math). Focus values <b>{insights.valued_resource}</b> most right now
+              (heuristic priority{insights.model_loaded ? '; policy uses the network for moves' : ''}).
+              Ports: {insights.ports.length ? insights.ports.join(', ') : 'none'}.
+            </div>
+            <table className="prod-table">
+              <thead>
+                <tr>
+                  <th />
+                  {RES.map((r) => <th key={r} style={{ color: RES_COLORS[RES.indexOf(r)] }}>{r.slice(0, 1)}</th>)}
+                </tr>
+              </thead>
+              <tbody>
+                {insights.production.map((row, i) => (
+                  <tr key={i} style={{ fontWeight: i === focus ? 700 : 400 }}>
+                    <td>{SEAT_NAMES[i]}</td>
+                    {row.map((v, r) => <td key={r}>{v.toFixed(2)}</td>)}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+    </aside>
+  )
+}
+
+function GameOver({
+  seats,
+  winner,
+  onLobby,
+  onRematch,
+  onDismiss,
+}: {
+  seats: string[]
+  winner: number | null
+  onLobby: () => void
+  onRematch: () => void
+  onDismiss: () => void
+}) {
+  return (
+    <div className="game-over">
+      <div className="card">
+        <h2>{winner == null ? 'No winner' : `${SEAT_NAMES[winner]} wins`}</h2>
+        <p>{winner == null ? 'The game ended without a winner.' : `${seats[winner]} reached 10 victory points.`}</p>
+        <div className="actions-row">
+          <button className="primary" onClick={onRematch}>Play again</button>
+          <button onClick={onLobby}>Lobby</button>
+          <button onClick={onDismiss}>Keep viewing</button>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function GameView({
+  meta, msg, act, error, winHist, insights, setInsightSeat, dismissOver, setDismissOver, onLobby, onRematch,
+}: {
+  meta: Meta
+  msg: StateMsg
+  act: (a: number) => void
+  error: string
+  winHist: number[][]
+  insights: Insights | null
+  setInsightSeat: (s: number) => void
+  dismissOver: boolean
+  setDismissOver: (b: boolean) => void
+  onLobby: () => void
+  onRematch: () => void
+}) {
+  const legal = useMemo(() => new Set(msg.legal), [msg.legal])
+  const st = msg.state
+  const focus = msg.insight_seat
+  return (
+    <>
+      {msg.over && !dismissOver && (
+        <GameOver seats={msg.seats} winner={msg.winner} onLobby={onLobby} onRematch={onRematch} onDismiss={() => setDismissOver(true)} />
+      )}
+      <div className="game-shell">
+        <div className="panel">
+          <h3>Players</h3>
+          <Players state={st} seats={msg.seats} acting={msg.acting} />
+          <h3 style={{ marginTop: 12 }}>Game log</h3>
+          <Log entries={msg.log} seats={msg.seats} />
+        </div>
+        <div className="center-col">
+          <div className="board-wrap">
+            <div className="board-meta">
+              <span>Turn {st.turn} · seed {msg.seed} · {msg.over ? 'game over' : `${msg.seats[msg.acting]} to act`}</span>
+              <Dice roll={st.last_roll} />
+            </div>
+            <Board meta={meta} state={st} legal={legal} onAction={act} />
+            <div className="board-meta">
+              <span>Bank {st.bank.join('/')} · dev deck {st.dev_deck_left}</span>
+            </div>
+          </div>
+          {msg.human_turn && <ActionPanel meta={meta} msg={msg} act={act} />}
+          {error && <div className="error panel">{error}</div>}
+          {msg.hints.length > 0 && (
+            <div className="hints panel">
+              <b>Network suggests</b>
+              {msg.hints.map((h) => (
+                <button key={h.action} onClick={() => act(h.action)}>{h.label} · {(h.prob * 100).toFixed(0)}%</button>
+              ))}
+            </div>
+          )}
+        </div>
+        <InsightsPanel
+          insights={insights}
+          seats={msg.seats}
+          focus={focus}
+          onFocus={setInsightSeat}
+          winHist={winHist}
+          hud={msg.hud.win}
+        />
+      </div>
+    </>
   )
 }
 
@@ -324,40 +640,46 @@ function Replays({ meta }: { meta: Meta }) {
   const open = (id: string) => {
     fetch(`/api/replays/${id}`).then((r) => r.json()).then((d) => { setFrames(d.frames); setSeats(d.seats); setI(0) })
   }
-  if (!frames)
+  if (!frames) {
     return (
       <section className="replays">
         <h2>Replays</h2>
-        {list.length === 0 && <p>No replays yet. Finished games are saved here.</p>}
+        {list.length === 0 && <p>No finished replays yet.</p>}
         {list.map((r) => (
           <div key={r.id} className="replay-row" onClick={() => open(r.id)}>
-            {r.id} · {r.seats.join(' / ')} · {r.actions} moves · winner {r.winner == null ? 'none' : `${r.seats[r.winner]} (seat ${r.winner + 1})`}
+            {r.id} · {r.seats.join(' / ')} · {r.actions} moves · winner {r.winner == null ? 'none' : `${r.seats[r.winner]}`}
           </div>
         ))}
       </section>
     )
+  }
   const f = frames[i]
   return (
-    <div className="game">
-      <div className="left">
-        <WinBar win={f.hud} seats={seats} />
-        <WinGraph series={frames.slice(0, i + 1).map((fr) => fr.hud)} seats={seats} />
-        <div className="hudnote">Each seat's own win estimate from its own view, scaled to 100%. The dashed line is 25%.</div>
-        <Board meta={meta} state={f.state} legal={new Set()} />
-        <div className="scrub">
-          <button onClick={() => setFrames(null)}>Back</button>
-          <button onClick={() => setI(Math.max(0, i - 1))}>‹</button>
-          <button onClick={() => setPlaying(!playing)}>{playing ? 'Pause' : 'Play'}</button>
-          <button onClick={() => setI(Math.min(frames.length - 1, i + 1))}>›</button>
-          <input type="range" min={0} max={frames.length - 1} value={i} onChange={(e) => setI(+e.target.value)} />
-          <span>{i}/{frames.length - 1}</span>
+    <div className="game-shell">
+      <div className="panel">
+        <h3>Players</h3>
+        <Players state={f.state} seats={seats} acting={f.state.current} />
+      </div>
+      <div className="center-col">
+        <div className="board-wrap">
+          <WinBar win={f.hud} seats={seats} />
+          <WinGraph series={frames.slice(0, i + 1).map((fr) => fr.hud)} seats={seats} />
+          <Board meta={meta} state={f.state} legal={new Set()} />
+          <div className="scrub">
+            <button onClick={() => setFrames(null)}>Back</button>
+            <button onClick={() => setI(Math.max(0, i - 1))}>‹</button>
+            <button onClick={() => setPlaying(!playing)}>{playing ? 'Pause' : 'Play'}</button>
+            <button onClick={() => setI(Math.min(frames.length - 1, i + 1))}>›</button>
+            <input type="range" min={0} max={frames.length - 1} value={i} onChange={(e) => setI(+e.target.value)} />
+            <span>{i}/{frames.length - 1}</span>
+          </div>
         </div>
       </div>
-      <div className="right">
-        <Players state={f.state} seats={seats} acting={f.state.current} />
+      <div className="panel">
+        <h3>Log</h3>
         <div className="log">
           {frames.slice(Math.max(1, i - 30), i + 1).map((fr, k) => (
-            <div key={k}>{fr.seat != null && <span style={{ color: SEAT_COLORS[fr.seat] }}>{seats[fr.seat]}</span>} {fr.label}</div>
+            <div className="entry" key={k}>{fr.seat != null && <span style={{ color: SEAT_COLORS[fr.seat], fontWeight: 700 }}>{seats[fr.seat]}</span>} {fr.label}</div>
           ))}
         </div>
       </div>
