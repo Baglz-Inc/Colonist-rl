@@ -20,6 +20,10 @@ def test_public_state_hides_non_viewer_hands():
     assert s["players"][0]["hand"] is not None
     assert s["players"][1]["hand"] is None
     assert s["players"][2]["hand"] is None
+    assert s["players"][0]["dev_bought_this_turn"] is not None
+    assert len(s["players"][0]["ports_owned"]) == 6
+    assert s["players"][1]["dev_bought_this_turn"] is None
+    assert len(s["players"][1]["ports_owned"]) == 6  # ports are public
     # Two human viewers: both humans visible, bots hidden.
     s2 = server.public_state(g, [0, 2])
     assert s2["players"][0]["hand"] is not None
@@ -28,6 +32,7 @@ def test_public_state_hides_non_viewer_hands():
     # Spectate all.
     s3 = server.public_state(g, None)
     assert all(p["hand"] is not None for p in s3["players"])
+    assert all(p["dev_bought_this_turn"] is not None for p in s3["players"])
 
 
 def test_describe_action_has_no_raw_coords():

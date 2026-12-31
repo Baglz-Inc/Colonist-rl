@@ -20,6 +20,10 @@ export interface Player {
   hand: number[] | null
   dev_cards: number
   dev_hand: number[] | null
+  /** Per-type counts bought this turn (visible seats only). */
+  dev_bought_this_turn?: number[] | null
+  /** Public: [wood2:1, brick2:1, sheep2:1, wheat2:1, ore2:1, generic3:1]. */
+  ports_owned?: boolean[]
   knights: number
   road_len: number
   public_vp: number

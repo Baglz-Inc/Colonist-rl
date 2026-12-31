@@ -116,14 +116,20 @@ def public_state(game: ce.Game, viewers: list[int] | None) -> dict:
     """
     s = json.loads(game.state_json())
     hands, devs = s.pop("hands"), s.pop("dev_hand")
+    bought_now = s.pop("dev_bought_this_turn", [0] * 5)
+    ports_owned = s.pop("ports_owned", [[False] * 6 for _ in range(4)])
+    current = int(s["current"])
     s["players"] = []
     for p in range(4):
         show = viewers is None or p in viewers
         s["players"].append({
-            "cards": sum(hands[p]),
+            "cards": int(sum(hands[p])),
             "hand": hands[p] if show else None,
-            "dev_cards": sum(devs[p]),
+            "dev_cards": int(sum(devs[p])),
             "dev_hand": devs[p] if show else None,
+            # Bought-this-turn counts apply only to the current seat's types.
+            "dev_bought_this_turn": list(bought_now) if show and p == current else ([0] * 5 if show else None),
+            "ports_owned": list(ports_owned[p]),
             "knights": s["knights"][p],
             "road_len": s["road_len"][p],
             "public_vp": s["public_vp"][p],

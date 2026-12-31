@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import './App.css'
 import { Board } from './Board'
-import type { Frame, Insights, Meta, StateMsg } from './types'
+import type { Frame, Insights, Meta, Player, StateMsg } from './types'
 import { DEV, RES, RES_COLORS, SEAT_COLORS, SEAT_NAMES } from './types'
 
 function bagText(bag: number[]) {
@@ -205,46 +205,255 @@ function WinBar({ win, seats }: { win: number[]; seats: string[] }) {
   )
 }
 
-function ResourceCards({ hand }: { hand: number[] }) {
+const COST_ROAD = [1, 1, 0, 0, 0]
+const COST_SETTLEMENT = [1, 1, 1, 1, 0]
+const COST_CITY = [0, 0, 0, 2, 3]
+const COST_DEV = [0, 0, 1, 1, 1]
+const BUILD_COSTS: { key: string; label: string; cost: number[] }[] = [
+  { key: 'road', label: 'Road', cost: COST_ROAD },
+  { key: 'settlement', label: 'Settlement', cost: COST_SETTLEMENT },
+  { key: 'city', label: 'City', cost: COST_CITY },
+  { key: 'dev', label: 'Dev card', cost: COST_DEV },
+]
+
+function canAfford(hand: number[], cost: number[]) {
+  return cost.every((c, i) => (hand[i] ?? 0) >= c)
+}
+
+function ResIcon({ res }: { res: number }) {
+  const common = { width: 22, height: 22, viewBox: '0 0 24 24', 'aria-hidden': true as const }
+  if (res === 0) {
+    return (
+      <svg {...common}>
+        <path d="M7 20 L10 8 L13 14 L16 6 L19 20 Z" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" />
+      </svg>
+    )
+  }
+  if (res === 1) {
+    return (
+      <svg {...common}>
+        <rect x="5" y="10" width="14" height="8" rx="1.5" fill="none" stroke="currentColor" strokeWidth="2" />
+        <path d="M8 10 V8 H16 V10" fill="none" stroke="currentColor" strokeWidth="2" />
+      </svg>
+    )
+  }
+  if (res === 2) {
+    return (
+      <svg {...common}>
+        <ellipse cx="12" cy="14" rx="6" ry="4.5" fill="none" stroke="currentColor" strokeWidth="2" />
+        <circle cx="9.5" cy="13" r="1" fill="currentColor" />
+        <circle cx="14.5" cy="13" r="1" fill="currentColor" />
+        <path d="M12 9.5 C12 7 14 6 15 5" fill="none" stroke="currentColor" strokeWidth="2" />
+      </svg>
+    )
+  }
+  if (res === 3) {
+    return (
+      <svg {...common}>
+        <circle cx="12" cy="13" r="5.5" fill="none" stroke="currentColor" strokeWidth="2" />
+        <path d="M12 7.5 V5 M9 8.5 L7.5 6.5 M15 8.5 L16.5 6.5" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+      </svg>
+    )
+  }
   return (
-    <div className="hand">
-      {hand.map((n, r) => n > 0 && (
-        <span key={r} className={`rcard r${r}`} title={RES[r]}>{RES[r].slice(0, 1).toUpperCase()}{n > 1 ? n : ''}</span>
-      ))}
-    </div>
+    <svg {...common}>
+      <path d="M6 16 L12 6 L18 16 Z" fill="none" stroke="currentColor" strokeWidth="2" strokeLinejoin="round" />
+      <path d="M9 16 L12 11 L15 16" fill="none" stroke="currentColor" strokeWidth="2" />
+    </svg>
   )
 }
 
-function DevCards({ hand }: { hand: number[] }) {
-  return (
-    <div className="hand">
-      {hand.map((n, d) => n > 0 && (
-        <span key={d} className="dcard" title={DEV[d]}>{DEV[d]}{n > 1 ? ` ×${n}` : ''}</span>
-      ))}
-    </div>
-  )
+/** Seat whose private hand the tray should show (acting human in hotseat). */
+function handFocusSeat(seats: string[], acting: number, players: Player[]): number | null {
+  const humans = seats.map((s, i) => (s === 'Human' ? i : -1)).filter((i) => i >= 0)
+  if (humans.length === 0) return null
+  if (humans.includes(acting) && players[acting]?.hand) return acting
+  const withHand = humans.find((i) => players[i]?.hand)
+  return withHand ?? null
 }
 
 function Players({ state, seats, acting }: { state: Frame['state']; seats: string[]; acting: number }) {
   return (
     <div className="players">
       {state.players.map((pl, i) => (
-        <div key={i} className={`player ${i === acting ? 'acting' : ''}`} style={{ borderColor: SEAT_COLORS[i] }}>
+        <div key={i} className={`player compact ${i === acting ? 'acting' : ''}`} style={{ borderColor: SEAT_COLORS[i] }}>
           <div className="pname">
             <span><span className="dot" style={{ background: SEAT_COLORS[i] }} />{SEAT_NAMES[i]}</span>
             <span className="tier">{seats[i]}</span>
           </div>
           <div className="pstats">
-            VP {pl.vp ?? pl.public_vp}{pl.vp == null ? '?' : ''} · cards {pl.cards} · dev {pl.dev_cards}
+            VP {pl.vp ?? pl.public_vp}{pl.vp == null ? '?' : ''}
+            {' · '}
+            <span className="card-count" title="Resource cards">{pl.cards} cards</span>
+            {' · '}
+            <span title="Development cards">{pl.dev_cards} dev</span>
             {state.longest_road === i && <span className="badge">LR</span>}
             {state.largest_army === i && <span className="badge la">LA</span>}
           </div>
-          <div className="pstats">knights {pl.knights} · road {pl.road_len}</div>
-          {pl.hand && <ResourceCards hand={pl.hand} />}
-          {pl.dev_hand && pl.dev_cards > 0 && <DevCards hand={pl.dev_hand} />}
+          <div className="pstats muted-row">knights {pl.knights} · road {pl.road_len}</div>
         </div>
       ))}
     </div>
+  )
+}
+
+function YourHandTray({
+  seat,
+  seats,
+  player,
+  acting,
+}: {
+  seat: number
+  seats: string[]
+  player: Player
+  acting: number
+}) {
+  const hand = player.hand ?? [0, 0, 0, 0, 0]
+  const handKey = `${hand[0]},${hand[1]},${hand[2]},${hand[3]},${hand[4]}`
+  const dev = player.dev_hand ?? [0, 0, 0, 0, 0]
+  const bought = player.dev_bought_this_turn ?? [0, 0, 0, 0, 0]
+  const ports = player.ports_owned ?? [false, false, false, false, false, false]
+  const prev = useRef<number[] | null>(null)
+  const [flash, setFlash] = useState<Record<number, { kind: 'gain' | 'loss'; delta: number }>>({})
+  const [pulseTotal, setPulseTotal] = useState(false)
+
+  useEffect(() => {
+    const before = prev.current
+    const now = handKey.split(',').map(Number)
+    prev.current = now
+    if (!before) return
+    const next: Record<number, { kind: 'gain' | 'loss'; delta: number }> = {}
+    let changed = false
+    for (let r = 0; r < 5; r++) {
+      const d = now[r] - before[r]
+      if (d > 0) {
+        next[r] = { kind: 'gain', delta: d }
+        changed = true
+      } else if (d < 0) {
+        next[r] = { kind: 'loss', delta: d }
+        changed = true
+      }
+    }
+    if (!changed) return
+    setFlash(next)
+    setPulseTotal(true)
+    const t = window.setTimeout(() => {
+      setFlash({})
+      setPulseTotal(false)
+    }, 900)
+    return () => window.clearTimeout(t)
+  }, [handKey])
+
+  const total = hand.reduce((a, b) => a + b, 0)
+  const isYou = seats[seat] === 'Human'
+  const title = isYou
+    ? acting === seat
+      ? 'Your hand'
+      : `Your hand · ${SEAT_NAMES[seat]} (waiting)`
+    : `${SEAT_NAMES[seat]} hand`
+
+  const portBits: string[] = []
+  if (ports[5]) portBits.push('3:1 any')
+  RES.forEach((name, r) => {
+    if (ports[r]) portBits.push(`2:1 ${name}`)
+  })
+  if (portBits.length === 0) portBits.push('4:1 bank only')
+
+  return (
+    <section className="your-hand" aria-label={title}>
+      <header className="your-hand-head">
+        <div>
+          <h3>{title}</h3>
+          <p className="your-hand-sub">
+            <span className="dot" style={{ background: SEAT_COLORS[seat] }} />
+            {SEAT_NAMES[seat]} · {seats[seat]}
+          </p>
+        </div>
+        <div className={`total-pill ${pulseTotal ? 'pulse' : ''}`}>
+          <span className="total-n">{total}</span>
+          <span className="total-l">{total === 1 ? 'card' : 'cards'}</span>
+        </div>
+      </header>
+
+      <div className="res-tray">
+        {RES.map((name, r) => (
+          <div
+            key={name}
+            className={`res-card r${r} ${flash[r]?.kind ?? ''} ${hand[r] === 0 ? 'empty' : ''}`}
+            style={{ ['--res' as string]: RES_COLORS[r] }}
+          >
+            <span className="res-icon"><ResIcon res={r} /></span>
+            <span className="res-name">{name}</span>
+            <span className="res-count">{hand[r]}</span>
+            {flash[r]?.kind === 'gain' && <span className="delta">+{flash[r].delta}</span>}
+            {flash[r]?.kind === 'loss' && <span className="delta">{flash[r].delta}</span>}
+          </div>
+        ))}
+      </div>
+
+      <div className="hand-meta">
+        <div className="afford-row">
+          <span className="meta-label">You can afford</span>
+          <div className="afford-chips">
+            {BUILD_COSTS.map((b) => {
+              const ok = canAfford(hand, b.cost)
+              return (
+                <span key={b.key} className={`afford ${ok ? 'yes' : 'no'}`} title={b.cost.map((c, i) => (c ? `${c} ${RES[i]}` : null)).filter(Boolean).join(', ')}>
+                  {ok ? '✓' : '·'} {b.label}
+                </span>
+              )
+            })}
+          </div>
+        </div>
+        <div className="port-row">
+          <span className="meta-label">Your ports</span>
+          <div className="port-chips">
+            {portBits.map((p) => (
+              <span key={p} className="port-chip">{p}</span>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div className="dev-tray">
+        <span className="meta-label">Development cards</span>
+        <div className="dev-groups">
+          <div className="dev-group">
+            <span className="dev-group-title">Playable</span>
+            <div className="dev-cards">
+              {DEV.map((name, d) => {
+                const n = Math.max(0, (dev[d] ?? 0) - (bought[d] ?? 0))
+                if (d === 1) return null // VP never playable as an action
+                if (n <= 0) return null
+                return <span key={name} className="dcard big">{name}{n > 1 ? ` ×${n}` : ''}</span>
+              })}
+              {!DEV.some((__, d) => d !== 1 && (dev[d] ?? 0) - (bought[d] ?? 0) > 0) && (
+                <span className="dev-empty">none</span>
+              )}
+            </div>
+          </div>
+          <div className="dev-group">
+            <span className="dev-group-title">Bought this turn</span>
+            <div className="dev-cards">
+              {DEV.map((name, d) => {
+                const n = bought[d] ?? 0
+                if (n <= 0) return null
+                return <span key={name} className="dcard big bought">{name}{n > 1 ? ` ×${n}` : ''}</span>
+              })}
+              {!bought.some((n) => n > 0) && <span className="dev-empty">none</span>}
+            </div>
+          </div>
+          {(dev[1] ?? 0) > 0 && (
+            <div className="dev-group">
+              <span className="dev-group-title">Victory point</span>
+              <div className="dev-cards">
+                <span className="dcard big vp">VP ×{dev[1]}</span>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </section>
   )
 }
 
@@ -623,6 +832,7 @@ function GameView({
   const legal = useMemo(() => new Set(msg.legal), [msg.legal])
   const st = msg.state
   const focus = msg.insight_seat
+  const traySeat = handFocusSeat(msg.seats, msg.acting, st.players)
   return (
     <>
       {msg.over && !dismissOver && (
@@ -646,6 +856,14 @@ function GameView({
               <span>Bank {st.bank.join('/')} · dev deck {st.dev_deck_left}</span>
             </div>
           </div>
+          {traySeat != null && st.players[traySeat]?.hand && (
+            <YourHandTray
+              seat={traySeat}
+              seats={msg.seats}
+              player={st.players[traySeat]}
+              acting={msg.acting}
+            />
+          )}
           {msg.human_turn && <ActionPanel meta={meta} msg={msg} act={act} />}
           {error && <div className="error panel">{error}</div>}
           {msg.hints.length > 0 && (

@@ -12,11 +12,14 @@ This project is a full stack for 4-player base Colonist rules. It has a fast Rus
 - **Hidden information** — card tracker and determinization for search. Look-ahead uses only what each seat can see. Multi-human seats on one socket do not show bot hands.
 - **Bot tiers** — Easy, Medium (tuned Balanced), Hard (trained policy), Grandmaster (Hard + determinized look-ahead). Without a model file, Hard and Grandmaster use Medium.
 - **RL pipeline** — imitation on bot games with domestic trades, masked PPO with a privileged critic, value refit, ONNX export. Policy covers bank and player trades (`NUM_TOTAL_ACTIONS` = 267).
-- **Web app** — human vs bots, resource and development cards, dice display, readable game log, trade panel, lobby options (seed, friendly robber, bot speed), game-over screen, and replay viewer.
+- **Web app** — human vs bots, dice display, readable game log, trade panel, lobby options (seed, friendly robber, bot speed), game-over screen, and replay viewer.
+- **Your hand tray** — always-visible tray under the board for the human seat (acting human in hotseat): large resource cards with counts, total cards, playable vs bought-this-turn development cards, what you can afford, and your port rates. Gains and losses flash after rolls, trades, steals, and discards. The player list stays compact (card counts only).
 - **Agent insights** — live panel for any seat: value-head win chance over time, policy top moves (and Grandmaster search scores), trade advice (accept / reject / counter with win-probability deltas), Monte Carlo estimates for win / Longest Road / Largest Army / turns to win / exit VP mix, expected production, ports, and heuristic resource priority. Figures are labeled as estimates. Rollouts run in Rust off the main loop.
 - **CI** — GitHub Actions runs Rust tests, Python tests (uv + maturin), and web lint/build.
 
 ![Agent insights panel](docs/insights-panel.png)
+
+![Your hand tray](docs/your-hand.png)
 
 ![Lobby with seed and bot options](docs/lobby.png)
 
