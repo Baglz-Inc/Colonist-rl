@@ -25,6 +25,15 @@ button.primary { background: #2f6fd6; color: #fff; border: none; padding: 8px 16
 .actions { margin-top: 8px; border: 1px solid #ddd; border-radius: 8px; padding: 8px; background: #fafafa; }
 .actions .phase { font-weight: 700; margin-bottom: 4px; }
 .actions .row { margin: 3px 0; font-size: 13px; }
+.trade-panel { margin: 8px 0; padding: 8px; border: 1px solid #c5d6ea; border-radius: 8px; background: #f3f7fc; }
+.trade-panel .phase { font-weight: 700; margin-bottom: 6px; }
+.trade-offer, .trade-draft { font-size: 13px; margin-bottom: 6px; }
+.trade-replies { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; font-size: 12px; }
+.trade-replies .reply.accept { color: #2e7d32; }
+.trade-replies .reply.reject { color: #c62828; }
+.trade-replies .reply.counter { color: #ef6c00; }
+.trade-replies .reply.pending { color: #666; }
+.trade-adj { display: inline-flex; gap: 2px; margin-right: 6px; }
 .tip { font-size: 12px; color: #555; }
 .hints, .search { margin-top: 8px; font-size: 13px; border: 1px dashed #bbb; border-radius: 8px; padding: 6px; }
 .hints button { display: block; }

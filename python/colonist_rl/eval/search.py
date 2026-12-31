@@ -43,10 +43,20 @@ class NetController:
         legal = game.legal_actions()
         if len(legal) == 1:
             return legal[0]
+        # Domestic trade actions sit outside the 239-action policy head.
+        policy_legal = [a for a in legal if a < C["NUM_ACTIONS"]]
+        if not policy_legal:
+            seed = int(torch.randint(0, 1 << 30, (1,), generator=self.gen))
+            return game.bot_action("Balanced", seed, None)
         probs, _ = self.evaluate(game)
+        masked = np.zeros_like(probs)
+        for a in policy_legal:
+            masked[a] = probs[a]
+        if masked.sum() <= 0:
+            return int(policy_legal[0])
         if self.greedy:
-            return int(np.argmax(probs))
-        p = probs ** (1.0 / self.temperature)
+            return int(np.argmax(masked))
+        p = masked ** (1.0 / self.temperature)
         p = p / p.sum()
         return int(np.random.default_rng(int(torch.randint(0, 1 << 30, (1,), generator=self.gen))).choice(len(p), p=p))
 
@@ -87,9 +97,14 @@ class SearchController:
         legal = game.legal_actions()
         if len(legal) == 1:
             return legal[0]
+        policy_legal = [a for a in legal if a < C["NUM_ACTIONS"]]
+        if not policy_legal:
+            return BotController(self.rollout_bot, self.tuned_dir, self.seed).act(game)
         t0 = time.time()
         probs, value = self.base.evaluate(game)
-        order = [a for a in np.argsort(-probs) if probs[a] > 0][: self.top_k]
+        order = [a for a in np.argsort(-probs) if probs[a] > 0 and a in set(policy_legal)][: self.top_k]
+        if not order:
+            return int(policy_legal[0])
         if len(order) == 1:
             return int(order[0])
         self.calls += 1

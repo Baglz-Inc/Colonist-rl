@@ -1,37 +1,40 @@
-# colonist-rl
+# Colonist RL
 
-A Catan simulator, a set of strategy bots, and a reinforcement-learning (RL) agent for 4-player base Colonist rules. The repository also has a web UI with 4 NPC tiers, a replay viewer, and a win-chance display.
+**Play Catan in the browser against heuristic and RL-trained bots — backed by a Rust rules engine.**
 
-## Contents
+![Colonist RL web app](docs/web-app.png)
 
-| Part | Location | Function |
+A full stack for 4-player base Colonist rules: a fast Rust simulator, strategy bots, imitation + PPO training, and a React UI with win-chance display, look-ahead search, and player-to-player trading.
+
+## Features
+
+- **Rules engine** — setup, dice, robber, builds, development cards, Longest Road / Largest Army, bank and harbor trades (4:1 / 3:1 / 2:1), and domestic player-to-player trades (propose, accept / reject / counter, confirm).
+- **Hidden information** — card tracker and determinization for search, so look-ahead respects what each seat can see.
+- **Bot tiers** — Easy, Medium (tuned Balanced), Hard (trained policy), Grandmaster (Hard + determinized look-ahead).
+- **RL pipeline** — imitation on bot games, masked PPO with a privileged critic, value refit, ONNX export.
+- **Web app** — human vs bots, trade panel, move hints, win-chance bar and graph, replay viewer.
+- **CI** — GitHub Actions runs Rust tests, Python tests (uv + maturin), and web lint/build.
+
+![Player trade panel](docs/trade-panel.png)
+
+## Results
+
+Numbers below come from `reports/`. In a 4-player field, **25% is break-even**.
+
+| Result | Detail | Source |
 |---|---|---|
-| Rules engine | `crates/catan-core` | Base rules, legal-move masks, observations, and hidden-card tracking. |
-| Bots | `crates/catan-bots` | Easy NPC, 7 strategy bots, tournaments, and look-ahead search. |
-| CLI | `crates/catan-cli` | `catan-sim` for benchmarks, tournaments, tuning, and strategy experiments. |
-| Python bindings | `crates/catan-py` | `colonist_rl.catan_engine`: parallel `VecEnv`, `Game`, and bot-game generation. |
-| Training | `python/colonist_rl/train` | Imitation warm start (`imitation.py`) and PPO league (`ppo.py`). |
-| Evaluation | `python/colonist_rl/eval` | Arena, Grandmaster search, and Catanatron benchmark. |
-| Dataset | `python/colonist_rl/data` | Validator for the 43k Colonist games. |
-| Server and UI | `python/colonist_rl/server`, `web/` | FastAPI WebSocket server and React client. |
-| Reports | `reports/` | Results of the experiments. |
+| Tuned Balanced (Medium) | 33.0% win rate in a tuned strategy tournament | `reports/strategy_report.md` |
+| Hard vs 3 Medium | 38.6% (95% CI 36.4–40.7), 2,000 games | `reports/e6_report.md` |
+| Grandmaster vs 3 Medium | 60.0%, 200 games | `reports/grandmaster_eval.json` |
+| Grandmaster vs 3 Hard | 38.4% (95% CI 36.3–40.6), 2,000 games | `reports/grandmaster_eval.json` |
+| Hard vs Catanatron AlphaBeta | 62.5% (95% CI 55.6–68.9), 200 games | `reports/catanatron_benchmark.json` |
+| Engine speed | 11,602 random games/s (target 10,000) | `reports/bench.json` |
 
-## Rules
+Hard-gate wins vs each fixed strategy (2,048 games each): Easy 96.7%, Balanced 38.7%, OwsPlus 43.9%, DevCardRush 62.8%, CityEngine 55.9%, RoadBuilder 62.8%, PortMaster 41.7%, BoardAdaptive 43.6% (`reports/hard_gate.json`).
 
-The engine uses base Catan rules as Colonist plays them, with 4 players:
+## Quick start
 
-- Setup in snake order. The second settlement gives its resources.
-- Bank and harbor trades. Player-to-player trades are not in the action space.
-- Discard half of the cards on a 7 when a player holds more than 7 cards.
-- Development deck of 14 knights, 5 VP cards, 2 road building, 2 year of plenty, and 2 monopoly. A player can play 1 card for each turn, but not a card bought in the same turn.
-- Longest Road (5 or more) and Largest Army (3 or more knights) give 2 VP each.
-- A player wins with 10 VP, only on the player's own turn.
-- The friendly robber is a configuration option. It is off by default.
-- One turn can have a maximum of 64 main-phase actions (`Config::max_turn_actions`). After this, only "end turn" is legal. This stops a weak policy from stalling a game.
-
-## Setup
-
-Install Rust, `uv`, and Node.js 20 or later. Then do these steps:
+Needs **Rust**, **uv**, and **Node.js 20+**.
 
 ```bash
 uv venv --python 3.12
@@ -41,200 +44,131 @@ maturin develop --release --uv
 cd web && npm install && cd ..
 ```
 
-For the Catanatron benchmark, also install the `bench` group:
-
-```bash
-uv sync --group dev --group bench
-```
-
-Do not use `cargo build` on the whole workspace. The `catan-py` crate links only through maturin. Use `cargo build --release -p catan-cli` for the CLI.
-
-## Tests
+Run tests:
 
 ```bash
 cargo test --release -p catan-core
+cargo test --release -p catan-bots
 python -m pytest
-cd web && npm run onnx-parity
+cd web && npm run lint && npm run build
 ```
 
-The Rust tests include a fuzz test of 10,000 random games. The Python tests cover the bindings, the model, the symmetry augmentation, GAE, search, and the dataset validator.
-
-## Strategy experiments
-
-```bash
-cargo build --release -p catan-cli
-./target/release/catan-sim experiments --boards 250000
-```
-
-This runs 5 experiments (about 7 million games, about 17 minutes on 14 cores):
-
-1. E1 is a tournament of the hand-written strategies.
-2. E2 tunes each strategy and runs a tournament of the tuned strategies.
-3. E3 analyzes the opening positions.
-4. E4 tests each tactic module.
-5. E5 tests the adaptive strategy.
-
-The results go to `reports/strategy_report.md`. The tuned weights go to `params/tuned/`.
-
-Main results:
-
-- Tuning increased the win rate of every strategy by 5 to 12 points on new seeds. The largest single change was a lower city priority.
-- Tuned Balanced is the strongest bot (33.0% in a 4-player field, where 25% is break-even). It is the Medium tier.
-- Of the 9 tactic modules, only "avoid discard" (+4.3 points) and "rob the leader" (+1.0 point) gave a significant gain.
-- The seat that plays first wins 27.3% of the games. The fourth seat wins 23.0%.
-
-## Training
-
-The training has 3 stages.
-
-1. **Imitation (Stage A).** The network learns to copy the tuned strategy bots. The games are generated in Rust during training, so no dataset is stored. Each sample gets a random board symmetry (12 rotations and reflections).
-
-   ```bash
-   python -m colonist_rl.train.imitation --chunks 40 --games-per-chunk 1000
-   ```
-
-2. **PPO league (Stage B).** Masked PPO with a critic that can see hidden cards. A KL penalty keeps the policy near the imitation policy at the start and decreases to 0. A small VP reward decreases to 0 by 30% of the run. The opponents are: the policy itself (50%), old snapshots chosen by difficulty (25%), and the fixed Rust bots (25%). A new model becomes "best" only when it wins more than 50% of 2,000 duplicate-board games against the old best model, with 95% confidence.
-
-   ```bash
-   python -m colonist_rl.train.ppo --init runs/imitation/model.pt --updates 60 --refit-value
-   ```
-
-3. **Value refit (Stage C).** The `--refit-value` option fits the win-chance head again on games of the final policy. The output is `runs/ppo/final.pt`.
-
-Use TensorBoard to monitor a run: `tensorboard --logdir runs`.
-
-### Results of the first run
-
-The first run used one M3 Max laptop. The imitation run had 40,000 bot games. The PPO run had 60 updates, with about 6 million learner decisions in 70 minutes. In a 4-player game, 25% is break-even.
-
-| Stage | Opponents | Win rate | Games |
-|---|---|---|---|
-| Imitation | 3 Easy bots | 92.7% (95% CI 91.5 to 93.8) | 2,048 |
-| Imitation | 3 tuned strategy bots | 26.5% (95% CI 24.6 to 28.5) | 2,048 |
-| PPO, final | 3 tuned strategy bots | 44.7% (95% CI 42.6 to 46.9) | 2,048 |
-
-The PPO model passed 5 of 6 promotion gates. At update 10, it won 59.4% of the head-to-head games against the imitation model. The gate at update 60 did not pass (50.5%), so the gain had become small. `runs/ppo/train_log.json` has the full log. A longer run, or a larger network, is the next step.
-
-The Hard tier then played 2,048 duplicate-board games against 3 copies of each opponent (`reports/hard_gate.json`). The gate passes when the lower end of the 95% interval is above 25%.
-
-| Opponent | Win rate | Gate |
-|---|---|---|
-| Easy | 96.7% (95% CI 95.8 to 97.4) | pass |
-| Balanced | 38.7% (95% CI 36.6 to 40.8) | pass |
-| OwsPlus | 43.9% (95% CI 41.8 to 46.1) | pass |
-| DevCardRush | 62.8% (95% CI 60.7 to 64.9) | pass |
-| CityEngine | 55.9% (95% CI 53.7 to 58.0) | pass |
-| RoadBuilder | 62.8% (95% CI 60.7 to 64.9) | pass |
-| PortMaster | 41.7% (95% CI 39.5 to 43.8) | pass |
-| BoardAdaptive | 43.6% (95% CI 41.4 to 45.7) | pass |
-
-The engine benchmark (`reports/bench.json`) ran 20,000 random games at 11,602 games/s. The target is 10,000 games/s.
-
-## After RL (E6)
-
-```bash
-python -m colonist_rl.eval.e6 --model models/hard.pt --boards 500
-```
-
-The Hard agent played 2,000 games against 3 Medium bots and won 38.6% (95% CI 36.4 to 40.7). Full tables are in `reports/e6_report.md`.
-
-- The agent started with an ore+wheat-heavy opening in 64.2% of games. Those games won 40.5%. Wood+brick-heavy starts won 31.2%.
-- A start with no wheat won 23.0%. A start with no ore won 27.3%.
-- Games that ended with 3 or more knights, or with Largest Army, won 55.3%. The agent held Largest Army in 44.9% of games.
-
-### Network
-
-The network is a graph network on the fixed board (19 tiles, 54 corners, 72 edges). It has 4 message-passing layers of width 96, with about 1.3 million parameters. Messages use small dense adjacency matrices. This is fast on Apple MPS and exports to ONNX as plain matrix products. The network has 3 outputs:
-
-- the policy over 239 actions, with illegal actions masked;
-- the win chance of each seat, from public information only;
-- a critic value that also uses hidden cards. Only training uses this output.
-
-## NPC tiers
-
-| Tier | Engine |
-|---|---|
-| Easy | Greedy bot with random noise. |
-| Medium | Tuned Balanced bot (`params/tuned/tiers.json`). |
-| Hard | Trained network, best move by policy. |
-| Grandmaster | Hard network plus look-ahead. For the top 6 moves, the Rust engine samples 24 hidden states that agree with what the player has seen, plays to the player's next turn, and scores the result with the win-chance head. Time limit: 500 ms. |
-
-To compare the tiers:
-
-```bash
-python -m colonist_rl.eval.search --spec Grandmaster,Hard,Hard,Hard --boards 500 --out reports/grandmaster_eval.json
-```
-
-Results for the first model (`reports/grandmaster_eval.json`). Each board is played 4 times with the seats rotated:
-
-| Tier | Opponents | Games | Win rate |
-|---|---|---|---|
-| Hard | 3 Medium | 200 | 41.5% |
-| Grandmaster | 3 Medium | 200 | 60.0% |
-| Grandmaster | 3 Hard | 2,000 | 38.4% (95% CI 36.3 to 40.6) |
-
-The Grandmaster gate passes: the lower end of the interval is above 25%.
-
-A Grandmaster move takes about 100 to 200 ms on the laptop.
-
-## Web UI
+Play in the browser (two terminals):
 
 ```bash
 uvicorn colonist_rl.server.app:app --port 8000
 cd web && npm run dev
 ```
 
-Open the address that Vite shows. Select a tier or "Human" for each seat, then select **Start**. The UI shows these items:
+Open the Vite URL. Pick a tier or **Human** for each seat, then **Start**.
 
-- the board, with the legal moves marked;
-- the win chance of each seat, from the value network, as a bar and as a graph over the game. When a human plays, the estimate uses only the information that the human can see;
-- the top 3 moves of the network (you can turn this off);
-- the look-ahead result for each Grandmaster move;
-- the replay viewer for finished games (stored in `runs/replays/`).
+Build the CLI with `cargo build --release -p catan-cli` (do not `cargo build` the whole workspace; `catan-py` links through maturin).
 
-The server uses the first model it finds in this order: `models/hard.pt`, `runs/ppo/final.pt`, `runs/ppo/best.pt`, `runs/imitation/model.pt`. The environment variable `COLONIST_HARD_MODEL` sets a different path. To serve the built UI from the server, run `npm run build` in `web/`.
+## Architecture
 
-## ONNX export
+```text
+                 ┌──────────────── web/ (React + Vite) ────────────────┐
+                 │  board · trade panel · win chance · replays         │
+                 └──────────────────────┬──────────────────────────────┘
+                                        │  /ws/game  /api/*
+                 ┌──────────────────────▼──────────────────────────────┐
+                 │     python/colonist_rl/server  (FastAPI)            │
+                 │  tiers · NetController · SearchController           │
+                 └──────────┬───────────────────────────┬──────────────┘
+        PyO3 bindings       │                           │  train / eval
+                 ┌──────────▼──────────┐     ┌──────────▼──────────────┐
+                 │  crates/catan-py    │     │  train · eval · models  │
+                 │  VecEnv · Game API  │     │  imitation · PPO · GNN  │
+                 └──────────┬──────────┘     └─────────────────────────┘
+                            │
+         ┌──────────────────┼──────────────────┐
+         ▼                  ▼                  ▼
+  catan-core          catan-bots           catan-cli
+  rules · obs         heuristics           tournaments
+  trades · tracker    look-ahead           experiments
+```
+
+| Part | Path | Role |
+|---|---|---|
+| Rules engine | `crates/catan-core` | Legal moves, observations, tracker, domestic trades |
+| Bots | `crates/catan-bots` | Heuristics, tournaments, rollout search |
+| CLI | `crates/catan-cli` | `catan-sim` benchmarks and strategy experiments |
+| Bindings | `crates/catan-py` | `colonist_rl.catan_engine` for Python |
+| Training / eval | `python/colonist_rl/` | Imitation, PPO, arena, Grandmaster, ONNX |
+| Server | `python/colonist_rl/server` | WebSocket game sessions |
+| UI | `web/` | React 19 client |
+| Reports | `reports/` | Experiment outputs |
+
+## Project layout
+
+```text
+crates/catan-core/     Rules, actions, observations, trade state
+crates/catan-bots/     Easy + strategy bots, tournaments
+crates/catan-cli/      catan-sim
+crates/catan-py/       PyO3 extension
+python/colonist_rl/    Train, eval, models, server, dataset tools
+web/                   React + TypeScript + Vite UI
+params/tuned/          Tuned strategy weights (Medium tier)
+docs/                  README screenshots
+reports/               Benchmark and training reports
+.github/workflows/     CI
+```
+
+## Rules (summary)
+
+4-player base Colonist rules:
+
+- Snake-order setup; the second settlement gives its resources.
+- Bank / harbor trades and domestic player trades (compose → respond → confirm).
+- Discard half on a 7 when holding more than 7 cards.
+- Dev deck: 14 knights, 5 VP, 2 road building, 2 year of plenty, 2 monopoly (one playable card per turn, not bought this turn).
+- Longest Road (≥5) and Largest Army (≥3 knights) give 2 VP each; win at 10 VP on your turn.
+- Optional friendly robber (off by default). Cap of 64 main-phase actions per turn (`Config::max_turn_actions`).
+
+Domestic trade actions sit **above** the 239-action policy head so trained networks keep working. Hard / Grandmaster fall back to the heuristic layer for trade-only decisions.
+
+## Training and reproduction
+
+1. **Imitation** — network copies tuned bots; games are generated in Rust during training.
+
+   ```bash
+   python -m colonist_rl.train.imitation --chunks 40 --games-per-chunk 1000
+   ```
+
+2. **PPO league** — masked PPO, privileged critic, decaying KL to imitation, promotion gates on duplicate boards.
+
+   ```bash
+   python -m colonist_rl.train.ppo --init runs/imitation/model.pt --updates 60 --refit-value
+   ```
+
+3. **Value refit** — `--refit-value` fits the public win-chance head on final-policy games → `runs/ppo/final.pt`.
+
+First laptop run (M3 Max): imitation 40k bot games; PPO 60 updates ≈ 6M learner decisions in ~70 minutes. Imitation vs 3 Easy: 92.7%; vs 3 tuned bots: 26.5%. PPO final vs 3 tuned bots: **44.7%** (95% CI 42.6–46.9), 2,048 games.
+
+Export ONNX and check parity:
 
 ```bash
 python -m colonist_rl.export_onnx --model runs/ppo/final.pt --out models/hard.onnx
 cd web && npm run onnx-parity
 ```
 
-The export command compares onnxruntime with PyTorch. The `onnx-parity` script compares onnxruntime-node with the same reference outputs. Both checks must have a maximum difference below 1e-4, and the best legal move must agree on all samples.
-
-## Catanatron benchmark
+Strategy experiments (large CPU job):
 
 ```bash
-python -m colonist_rl.eval.catanatron_adapter --model runs/ppo/final.pt --games 400
+cargo build --release -p catan-cli
+./target/release/catan-sim experiments --boards 250000
 ```
 
-The agent plays inside Catanatron games against 3 bots of one type: WeightedRandom, ValueFunction, or AlphaBeta. A copy of each game runs in this engine and receives the Catanatron action log. The two engines have small rule differences (for example, the bank-shortage rule). When the hands or the bank differ, the copy takes the Catanatron values. The report counts these corrections. If the copy cannot continue, the agent plays random moves for the rest of that game, and the report counts the game as "desync". The results go to `reports/catanatron_benchmark.json`.
+The server loads the first model it finds: `models/hard.pt`, `runs/ppo/final.pt`, `runs/ppo/best.pt`, or `runs/imitation/model.pt` (override with `COLONIST_HARD_MODEL`). Trained weights under `models/` are not committed; without them, Hard and Grandmaster use Medium.
 
-Results for the first model (Hard tier, without look-ahead). The agent plays 1 seat against 3 Catanatron bots, and 25% is break-even:
+## Limitations and roadmap
 
-| Opponents | Games | Win rate | 95% CI | Desync games |
-|---|---|---|---|---|
-| 3 WeightedRandom | 400 | 100% | 99.0 to 100 | 0 |
-| 3 ValueFunction | 400 | 65.8% | 61.0 to 70.2 | 2 |
-| 3 AlphaBeta | 200 | 62.5% | 55.6 to 68.9 | 2 |
+- The network does not propose domestic trades yet (trade actions are outside the 239 policy head). Retrain with trading in the head for end-to-end RL trading.
+- Grandmaster rollouts finish turns with the Medium bot, not the network.
+- Training runs here are short laptop runs; longer runs should strengthen the agent.
+- Training `VecEnv` keeps `player_trade` off so imitation / PPO masks stay inside 239 actions.
+- The optional 43k Colonist dataset is not in the repo; see `python/colonist_rl/data/` for the validator.
 
-These numbers do not include the Grandmaster look-ahead. Catanatron rules are not the same as Colonist rules in all details, so use these results only as an approximate comparison.
+## Licence
 
-## 43k Colonist games
-
-The dataset is not in this repository. Put the JSON files in `data/games/`, then run:
-
-```bash
-python -m colonist_rl.data.dataset_43k --games data/games
-```
-
-The validator replays each game through the rules engine. It accepts a game only when every action is legal, the winner agrees, and the winner's VP agrees. It writes `reports/dataset_43k_report.md`, and it writes samples from the view of the acting player to `data/43k_samples.npz`. `imitation.py` uses that file when it is present.
-
-The public README of the dataset does not give the full schema. All assumptions about key names and enums are in `SCHEMA` in `python/colonist_rl/data/colonist_format.py`. The coordinate convention is not assumed: the validator tries each supported convention on the first games and uses the one that replays the most games. The tests use synthetic games in the assumed format. The validator has not been run on the real files yet. If the report shows many `schema` rejections, change `SCHEMA` first.
-
-## Limits
-
-- Player-to-player trades are not in the action space. Colonist players trade often, so the agent does not play the full Colonist game yet.
-- The Grandmaster look-ahead uses the Medium bot to finish turns, not the network.
-- The training runs in this repository are short runs on one laptop. Longer runs will give a stronger agent.
+[MIT](LICENSE) © 2026 William Baglole

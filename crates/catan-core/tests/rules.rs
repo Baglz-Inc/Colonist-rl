@@ -62,6 +62,12 @@ fn biased_random(g: &Game, rng: &mut Rng) -> usize {
             A_BUY_DEV => 6.0,
             A_END_TURN => 2.0,
             a if (A_TRADE..A_BUY_DEV).contains(&a) => 0.5,
+            A_DOMESTIC => 0.15,
+            A_TRADE_ACCEPT => 0.4,
+            A_TRADE_REJECT => 0.8,
+            A_TRADE_CANCEL => 0.3,
+            A_TRADE_SUBMIT => 0.5,
+            a if is_domestic_action(a) => 0.25,
             _ => 1.0,
         }
     };
@@ -89,8 +95,12 @@ fn fuzz_10000_games() {
         while !g.is_over() {
             if steps % 7 == 0 {
                 check_invariants(&g);
+                let legal = g.legal_actions();
+                assert!(!legal.is_empty(), "no legal action in {:?}", g.phase);
                 g.legal_mask(&mut mask);
-                assert!(mask.iter().any(|&m| m), "no legal action in {:?}", g.phase);
+                if !matches!(g.phase, Phase::TradeCompose | Phase::TradeRespond | Phase::TradeConfirm) {
+                    assert!(mask.iter().any(|&m| m), "empty policy mask in {:?}", g.phase);
+                }
                 let me = g.acting_seat();
                 obs::encode(&g, me, &mut bufs.0, &mut bufs.1, &mut bufs.2, &mut bufs.3, &mut bufs.4);
                 assert!(bufs.3.iter().all(|x| x.is_finite()));
@@ -264,6 +274,112 @@ fn determinize_keeps_public_state() {
         }
         assert_eq!(d.dev_deck.len(), g.dev_deck.len());
     }
+}
+
+#[test]
+fn domestic_trade_accept_and_confirm() {
+    let mut g = empty_game();
+    g.hands[0] = [2, 0, 0, 0, 0];
+    g.hands[1] = [0, 2, 0, 0, 0];
+    // Seats 2 and 3 hold an unrelated card so Reject is not the only legal reply
+    // (advance_forced would otherwise auto-reject empty hands).
+    g.hands[2][SHEEP] = 1;
+    g.hands[3][SHEEP] = 1;
+    g.bank[WOOD] -= 2;
+    g.bank[BRICK] -= 2;
+    g.bank[SHEEP] -= 2;
+    for o in 1..4 {
+        g.tracker.known[o][0][WOOD] = 2;
+    }
+    for o in [0, 2, 3] {
+        g.tracker.known[o][1][BRICK] = 2;
+    }
+    for o in [0, 1, 3] {
+        g.tracker.known[o][2][SHEEP] = 1;
+    }
+    for o in [0, 1, 2] {
+        g.tracker.known[o][3][SHEEP] = 1;
+    }
+    assert!(g.legal_actions().contains(&A_DOMESTIC));
+    g.step(A_DOMESTIC).unwrap();
+    assert_eq!(g.phase, Phase::TradeCompose);
+    g.step(A_TRADE_GIVE_INC + WOOD).unwrap();
+    g.step(A_TRADE_WANT_INC + BRICK).unwrap();
+    g.step(A_TRADE_SUBMIT).unwrap();
+    assert_eq!(g.phase, Phase::TradeRespond);
+    assert_eq!(g.acting_seat(), 1);
+    g.step(A_TRADE_ACCEPT).unwrap();
+    assert_eq!(g.acting_seat(), 2);
+    g.step(A_TRADE_REJECT).unwrap();
+    assert_eq!(g.acting_seat(), 3);
+    g.step(A_TRADE_REJECT).unwrap();
+    assert_eq!(g.phase, Phase::TradeConfirm);
+    assert_eq!(g.acting_seat(), 0);
+    let conf = A_TRADE_CONFIRM; // relative +1 = seat 1
+    g.step(conf).unwrap();
+    assert_eq!(g.phase, Phase::Main);
+    assert_eq!(g.hands[0], [1, 1, 0, 0, 0]);
+    assert_eq!(g.hands[1], [1, 1, 0, 0, 0]);
+    check_invariants(&g);
+}
+
+#[test]
+fn domestic_trade_rejects_giveaway_and_caps_offers() {
+    let mut g = empty_game();
+    g.hands[0] = [4, 0, 0, 0, 0];
+    g.bank[WOOD] -= 4;
+    for o in 1..4 {
+        g.tracker.known[o][0][WOOD] = 4;
+    }
+    g.step(A_DOMESTIC).unwrap();
+    g.step(A_TRADE_GIVE_INC + WOOD).unwrap();
+    assert!(!g.legal_actions().contains(&A_TRADE_SUBMIT), "one-sided offer must not submit");
+    g.step(A_TRADE_CANCEL).unwrap();
+    assert_eq!(g.phase, Phase::Main);
+    for _ in 0..MAX_DOMESTIC_OFFERS {
+        g.step(A_DOMESTIC).unwrap();
+        g.step(A_TRADE_GIVE_INC + WOOD).unwrap();
+        g.step(A_TRADE_WANT_INC + BRICK).unwrap();
+        g.step(A_TRADE_SUBMIT).unwrap();
+        // Empty-handed opponents have only Reject; advance_forced applies it.
+        assert_eq!(g.phase, Phase::Main);
+    }
+    assert!(!g.legal_actions().contains(&A_DOMESTIC));
+}
+
+#[test]
+fn domestic_counter_offer_exchange() {
+    let mut g = empty_game();
+    g.hands[0] = [0, 0, 2, 0, 0];
+    g.hands[1] = [2, 0, 0, 0, 0];
+    g.bank[SHEEP] -= 2;
+    g.bank[WOOD] -= 2;
+    for o in 1..4 {
+        g.tracker.known[o][0][SHEEP] = 2;
+    }
+    for o in [0, 2, 3] {
+        g.tracker.known[o][1][WOOD] = 2;
+    }
+    g.step(A_DOMESTIC).unwrap();
+    g.step(A_TRADE_GIVE_INC + SHEEP).unwrap();
+    g.step(A_TRADE_WANT_INC + BRICK).unwrap();
+    g.step(A_TRADE_SUBMIT).unwrap();
+    // seat 1 cannot accept (no brick) — counter wood for sheep
+    assert!(!g.legal_actions().contains(&A_TRADE_ACCEPT));
+    g.step(A_DOMESTIC).unwrap();
+    assert_eq!(g.phase, Phase::TradeCompose);
+    g.step(A_TRADE_GIVE_INC + WOOD).unwrap();
+    g.step(A_TRADE_WANT_INC + SHEEP).unwrap();
+    g.step(A_TRADE_SUBMIT).unwrap();
+    // seats 2 and 3 auto-reject (empty hand)
+    assert_eq!(g.phase, Phase::TradeConfirm);
+    let conf = A_TRADE_CONFIRM; // relative +1 = seat 1
+    g.step(conf).unwrap();
+    assert_eq!(g.hands[0][WOOD], 1);
+    assert_eq!(g.hands[0][SHEEP], 1);
+    assert_eq!(g.hands[1][WOOD], 1);
+    assert_eq!(g.hands[1][SHEEP], 1);
+    check_invariants(&g);
 }
 
 #[test]

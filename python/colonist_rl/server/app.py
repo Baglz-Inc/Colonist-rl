@@ -31,6 +31,7 @@ REPLAYS = ROOT / "runs" / "replays"
 REPLAYS.mkdir(parents=True, exist_ok=True)
 MODEL_CANDIDATES = ["models/hard.pt", "runs/ppo/final.pt", "runs/ppo/best.pt", "runs/imitation/model.pt"]
 TIERS = ["Easy", "Medium", "Hard", "Grandmaster"]
+RES = ["wood", "brick", "sheep", "wheat", "ore"]
 
 
 def _device():
@@ -207,9 +208,32 @@ class Session:
 
     def record(self, seat: int, a: int):
         g = self.game
-        entry = {"seat": seat, "action": a, "label": ce.describe_action(a)}
+        label = ce.describe_action(a)
+        st = json.loads(g.state_json())
+        dom = st.get("domestic")
+
+        def bag_text(bag: list[int]) -> str:
+            parts = [f"{n} {RES[i]}" for i, n in enumerate(bag) if n]
+            return "/".join(parts) if parts else "nothing"
+
+        if a == C["A_TRADE_SUBMIT"] and dom:
+            reply = (dom.get("replies") or [None] * 4)[seat] or {}
+            if reply.get("kind") == "counter":
+                label = f"counters with {bag_text(reply.get('give') or [])} for {bag_text(reply.get('want') or [])}"
+            else:
+                label = f"offers {bag_text(dom.get('offer_give') or [])} for {bag_text(dom.get('offer_want') or [])}"
+        elif a == C["A_TRADE_ACCEPT"]:
+            label = "accepts the trade"
+        elif a == C["A_TRADE_REJECT"]:
+            label = "rejects the trade"
+        elif a == C["A_TRADE_CANCEL"]:
+            label = "cancels the trade"
+        elif C["A_TRADE_CONFIRM"] <= a < C["A_TRADE_GIVE_INC"]:
+            rel = a - C["A_TRADE_CONFIRM"] + 1
+            partner = (seat + rel) % 4
+            label = f"completes trade with seat {partner + 1}"
+        entry = {"seat": seat, "action": a, "label": label}
         if a == C["A_ROLL"]:
-            st = json.loads(g.state_json())
             entry["roll"] = st["last_roll"]
         self.log.append(entry)
         self.log = self.log[-200:]

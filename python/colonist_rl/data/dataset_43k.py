@@ -389,6 +389,9 @@ def synthetic_game(seed: int, conv: Convention = DEFAULT_CONVENTION, bots=("Bala
     rng = random.Random(seed)
     tile_xy, corner_xyz, edge_xyz = inverse_maps(conv)
     g = ce.Game(seed, False, False)
+    # Synthetic logs use `external_trade` for player trades. Engine domestic actions stay off so
+    # the Colonist replay path stays the same.
+    g.set_player_trade(False)
     st = json.loads(g.state_json())
     hex_ids = rng.sample(range(100, 200), 19)
     corner_ids = rng.sample(range(1000, 2000), 54)
