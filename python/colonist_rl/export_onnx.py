@@ -2,9 +2,10 @@
 
     python -m colonist_rl.export_onnx --model runs/ppo/final.pt --out models/hard.onnx
 
-Inputs: tiles [B,19,8], verts [B,54,22], edges [B,72,5], glob [B,114] (float32, seat-relative).
-Outputs: logits [B,239] (unmasked; apply the legal mask before softmax), value [B,4] (win-probability
-logits for the acting seat, then the next 3 seats in turn order).
+Inputs: tiles [B,19,8], verts [B,54,22], edges [B,72,5], glob [B,GLOBAL_F] (float32, seat-relative;
+GLOBAL_F includes a domestic-trade block).
+Outputs: logits [B,POLICY_ACTIONS] (unmasked; apply the legal mask before softmax; includes domestic
+trades), value [B,4] (win-probability logits for the acting seat, then the next 3 seats in turn order).
 The fixture holds real observations and the PyTorch outputs, for the onnxruntime-node test in web/.
 """
 

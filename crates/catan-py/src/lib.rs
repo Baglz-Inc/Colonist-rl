@@ -48,7 +48,7 @@ fn obs_dict<'py>(py: Python<'py>, flat: Vec<f32>, masks: Vec<bool>, n: usize) ->
     d.set_item("edges", e.into_pyarray_bound(py).reshape([n, NUM_EDGES, obs::EDGE_F])?)?;
     d.set_item("glob", gl.into_pyarray_bound(py).reshape([n, GLOBAL_F])?)?;
     d.set_item("priv", p.into_pyarray_bound(py).reshape([n, PRIV_F])?)?;
-    d.set_item("mask", masks.into_pyarray_bound(py).reshape([n, NUM_ACTIONS])?)?;
+    d.set_item("mask", masks.into_pyarray_bound(py).reshape([n, NUM_TOTAL_ACTIONS])?)?;
     Ok(d)
 }
 
@@ -109,6 +109,10 @@ fn constants(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     for (k, v) in [
         ("NUM_ACTIONS", NUM_ACTIONS),
         ("NUM_TOTAL_ACTIONS", NUM_TOTAL_ACTIONS),
+        // Policy / mask width (full action space including domestic trades).
+        ("POLICY_ACTIONS", NUM_TOTAL_ACTIONS),
+        ("TRADE_F", obs::TRADE_F),
+        ("GLOBAL_BASE_F", obs::GLOBAL_BASE_F),
         ("A_SETTLE", A_SETTLE),
         ("A_CITY", A_CITY),
         ("A_ROAD", A_ROAD),
@@ -241,8 +245,8 @@ impl VecEnv {
     fn collect<'py>(&self, py: Python<'py>, ended: Vec<Ended>) -> PyResult<Bound<'py, PyDict>> {
         let n = self.slots.len();
         let mut flat = vec![0f32; n * OBS_LEN];
-        let mut masks = vec![false; n * NUM_ACTIONS];
-        flat.par_chunks_mut(OBS_LEN).zip(masks.par_chunks_mut(NUM_ACTIONS)).zip(self.slots.par_iter()).for_each(|((o, m), slot)| {
+        let mut masks = vec![false; n * NUM_TOTAL_ACTIONS];
+        flat.par_chunks_mut(OBS_LEN).zip(masks.par_chunks_mut(NUM_TOTAL_ACTIONS)).zip(self.slots.par_iter()).for_each(|((o, m), slot)| {
             let s = slot.game.acting_seat();
             encode_into(&slot.game, s, o);
             slot.game.legal_mask(m);
@@ -275,8 +279,8 @@ impl VecEnv {
     #[pyo3(signature = (num_envs, seed, bots, tuned_dir=None, friendly_robber=false, duplicate=false, max_turns=400))]
     fn new(num_envs: usize, seed: u64, bots: Vec<String>, tuned_dir: Option<String>, friendly_robber: bool, duplicate: bool, max_turns: u32) -> PyResult<Self> {
         let bots = bots.iter().map(|b| parse_bot(b, tuned_dir.as_deref())).collect::<PyResult<Vec<_>>>()?;
-        // Training keeps the 239-action policy mask; bots in the env do not open domestic trades.
-        let config = Config { friendly_robber, max_turns, player_trade: false, ..Config::default() };
+        // Domestic trades are on so the learner sees trade actions in the full policy mask.
+        let config = Config { friendly_robber, max_turns, player_trade: true, ..Config::default() };
         let mut root = Rng::new(seed);
         let slots = (0..num_envs)
             .map(|_| {
@@ -388,7 +392,7 @@ fn generate_bot_games<'py>(
             .map(|gi| {
                 let mut rng = Rng::new(seed.wrapping_mul(0x5851_F42D).wrapping_add(gi as u64));
                 let seating = rows[rng.below(rows.len())];
-                let mut g = Game::new(rng.next_u64(), Config { player_trade: false, ..Config::default() });
+                let mut g = Game::new(rng.next_u64(), Config { player_trade: true, ..Config::default() });
                 let mut bot_rngs: [Rng; 4] = std::array::from_fn(|_| rng.fork());
                 let mut out = Vec::new();
                 g.advance_forced();
@@ -396,10 +400,11 @@ fn generate_bot_games<'py>(
                 while !g.is_over() && steps < 20_000 {
                     let s = g.acting_seat();
                     let a = bots[seating[s]].act(&g, &mut bot_rngs[s]);
-                    let mut mask = vec![false; NUM_ACTIONS];
+                    let mut mask = vec![false; NUM_TOTAL_ACTIONS];
                     g.legal_mask(&mut mask);
-                    // Imitation samples stay inside the 239-action policy head.
-                    if a < NUM_ACTIONS && mask.iter().filter(|&&m| m).count() > 1 {
+                    // Skip give/want micro-edits in imitation (too frequent); keep open/submit/accept/reject/confirm.
+                    let micro = (A_TRADE_GIVE_INC..NUM_TOTAL_ACTIONS).contains(&a);
+                    if !micro && mask.iter().filter(|&&m| m).count() > 1 {
                         let mut o = vec![0f32; OBS_LEN];
                         encode_into(&g, s, &mut o);
                         out.push(Sample { obs: o, mask, action: a as i64, seat: s as i64, bot: seating[s] as i64, game: gi as i64, winner_rel: -1 });
@@ -419,7 +424,7 @@ fn generate_bot_games<'py>(
     let samples: Vec<Sample> = games.into_iter().flatten().collect();
     let n = samples.len();
     let mut flat = Vec::with_capacity(n * OBS_LEN);
-    let mut masks = Vec::with_capacity(n * NUM_ACTIONS);
+    let mut masks = Vec::with_capacity(n * NUM_TOTAL_ACTIONS);
     for s in &samples {
         flat.extend_from_slice(&s.obs);
         masks.extend_from_slice(&s.mask);
@@ -649,7 +654,7 @@ impl PyGame {
     fn observe<'py>(&self, py: Python<'py>, seat: usize) -> PyResult<Bound<'py, PyDict>> {
         let mut flat = vec![0f32; OBS_LEN];
         encode_into(&self.g, seat, &mut flat);
-        let mut mask = vec![false; NUM_ACTIONS];
+        let mut mask = vec![false; NUM_TOTAL_ACTIONS];
         if self.g.acting_seat() == seat {
             self.g.legal_mask(&mut mask);
         }
@@ -684,7 +689,7 @@ impl PyGame {
         let n = leaves.len();
         let mut flat = vec![0f32; n * OBS_LEN];
         flat.par_chunks_mut(OBS_LEN).zip(leaves.par_iter()).for_each(|(o, l)| encode_into(&l.game, me, o));
-        let masks = vec![false; n * NUM_ACTIONS];
+        let masks = vec![false; n * NUM_TOTAL_ACTIONS];
         let d = obs_dict(py, flat, masks, n)?;
         d.set_item("candidate", leaves.iter().map(|l| l.candidate as i64).collect::<Vec<_>>().into_pyarray_bound(py))?;
         d.set_item(

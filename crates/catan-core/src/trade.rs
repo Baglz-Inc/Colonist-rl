@@ -34,6 +34,9 @@ pub struct DomesticTrade {
     pub offer_give: [u8; 5],
     pub offer_want: [u8; 5],
     pub is_counter: bool,
+    /// How many counter-offers this trade already took (capped so games do not stall).
+    #[serde(default)]
+    pub counter_count: u8,
     pub replies: [TradeReply; 4],
 }
 
@@ -47,6 +50,7 @@ impl DomesticTrade {
             offer_give: [0; 5],
             offer_want: [0; 5],
             is_counter: false,
+            counter_count: 0,
             replies: std::array::from_fn(|s| if s == proposer as usize { TradeReply::None } else { TradeReply::Pending }),
         }
     }
@@ -56,6 +60,7 @@ impl DomesticTrade {
         self.give = [0; 5];
         self.want = [0; 5];
         self.is_counter = true;
+        self.counter_count = self.counter_count.saturating_add(1);
     }
 
     pub fn offer_ok(&self) -> bool {

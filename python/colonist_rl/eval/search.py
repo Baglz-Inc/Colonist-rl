@@ -4,6 +4,9 @@ For the top-k moves by policy prior, the Rust engine samples hidden states that 
 acting seat has seen, plays each move, and continues with a heuristic bot until the acting seat's
 next turn. The value head scores every leaf from the acting seat's view; at the root each seat
 maximizes its own win probability (the MaxN rule). The prior only breaks near ties.
+
+The policy head covers domestic trade actions (`NUM_TOTAL_ACTIONS`). Hard / Grandmaster no longer
+fall back to the heuristic when only trade actions are legal.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ from colonist_rl import catan_engine as ce
 from colonist_rl.models.gnn import CatanNet, masked_logits
 
 C = ce.constants()
+POLICY_ACTIONS = C.get("POLICY_ACTIONS", C["NUM_TOTAL_ACTIONS"])
 
 
 class NetController:
@@ -35,7 +39,14 @@ class NetController:
         o = game.observe(seat)
         t = {k: torch.as_tensor(o[k], device=self.dev) for k in ("tiles", "verts", "edges", "glob", "mask")}
         logits, vlog, _ = self.net(t["tiles"], t["verts"], t["edges"], t["glob"])
-        probs = torch.softmax(masked_logits(logits, t["mask"]), -1)[0].cpu().numpy()
+        # Mask may be longer than logits only if shapes drift; crop/pad safely.
+        mask = t["mask"]
+        if mask.shape[-1] != logits.shape[-1]:
+            m = torch.zeros_like(logits, dtype=torch.bool)
+            n = min(mask.shape[-1], logits.shape[-1])
+            m[..., :n] = mask[..., :n]
+            mask = m
+        probs = torch.softmax(masked_logits(logits, mask), -1)[0].cpu().numpy()
         value = torch.softmax(vlog, -1)[0].cpu().numpy()
         return probs, value
 
@@ -43,17 +54,13 @@ class NetController:
         legal = game.legal_actions()
         if len(legal) == 1:
             return legal[0]
-        # Domestic trade actions sit outside the 239-action policy head.
-        policy_legal = [a for a in legal if a < C["NUM_ACTIONS"]]
-        if not policy_legal:
-            seed = int(torch.randint(0, 1 << 30, (1,), generator=self.gen))
-            return game.bot_action("Balanced", seed, None)
         probs, _ = self.evaluate(game)
         masked = np.zeros_like(probs)
-        for a in policy_legal:
-            masked[a] = probs[a]
+        for a in legal:
+            if a < len(masked):
+                masked[a] = probs[a]
         if masked.sum() <= 0:
-            return int(policy_legal[0])
+            return int(legal[0])
         if self.greedy:
             return int(np.argmax(masked))
         p = masked ** (1.0 / self.temperature)
@@ -97,14 +104,15 @@ class SearchController:
         legal = game.legal_actions()
         if len(legal) == 1:
             return legal[0]
-        policy_legal = [a for a in legal if a < C["NUM_ACTIONS"]]
-        if not policy_legal:
-            return BotController(self.rollout_bot, self.tuned_dir, self.seed).act(game)
+        # Look-ahead is expensive on compose micro-actions; use the policy there.
+        if game.phase() == "TradeCompose":
+            return self.base.act(game)
         t0 = time.time()
         probs, value = self.base.evaluate(game)
-        order = [a for a in np.argsort(-probs) if probs[a] > 0 and a in set(policy_legal)][: self.top_k]
+        legal_set = set(legal)
+        order = [a for a in np.argsort(-probs) if probs[a] > 0 and a in legal_set][: self.top_k]
         if not order:
-            return int(policy_legal[0])
+            return int(legal[0])
         if len(order) == 1:
             return int(order[0])
         self.calls += 1

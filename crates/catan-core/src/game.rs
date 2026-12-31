@@ -48,7 +48,8 @@ pub enum Phase {
     GameOver,
 }
 
-/// Phases that the observation one-hot uses. Trade phases map to `Main` so `GLOBAL_F` stays fixed.
+/// Phases that the observation one-hot uses. Trade phases map to `Main`; open-trade detail
+/// lives in the `TRADE_F` block at the end of the global vector.
 pub const PHASES: [Phase; 11] = [
     Phase::SetupSettlement,
     Phase::SetupRoad,
@@ -73,9 +74,12 @@ pub struct Config {
     /// Main-phase actions allowed in one turn before only ending the turn stays legal (0 = no cap).
     #[serde(default = "default_turn_actions")]
     pub max_turn_actions: u16,
-    /// Allow domestic player-to-player trades. Training VecEnv turns this off.
+    /// Allow domestic player-to-player trades.
     #[serde(default = "default_player_trade")]
     pub player_trade: bool,
+    /// Cap on give/want edit actions in one TradeCompose. Stops bots from thrashing.
+    #[serde(default = "default_compose_edits")]
+    pub max_compose_edits: u16,
 }
 
 fn default_turn_actions() -> u16 {
@@ -86,6 +90,10 @@ fn default_player_trade() -> bool {
     true
 }
 
+fn default_compose_edits() -> u16 {
+    16
+}
+
 impl Default for Config {
     fn default() -> Self {
         Config {
@@ -94,6 +102,7 @@ impl Default for Config {
             vp_to_win: 10,
             max_turn_actions: MAX_TURN_ACTIONS,
             player_trade: true,
+            max_compose_edits: default_compose_edits(),
         }
     }
 }
@@ -168,6 +177,9 @@ pub struct Game {
     /// Domestic offers opened by the current player this turn.
     #[serde(default)]
     pub domestic_offers: u8,
+    /// Give/want edit count in the current TradeCompose (reset when compose starts).
+    #[serde(default)]
+    pub compose_edits: u16,
 }
 
 impl Game {
@@ -233,6 +245,7 @@ impl Game {
             ports_owned: [[false; 6]; 4],
             domestic: None,
             domestic_offers: 0,
+            compose_edits: 0,
         }
     }
 
@@ -402,11 +415,23 @@ impl Game {
         out
     }
 
-    /// Policy / network legal mask (`NUM_ACTIONS` = 239). Domestic trade actions are omitted.
+    /// Fill a legal-action mask.
+    ///
+    /// - Length `NUM_ACTIONS` (239): core actions only; trade phases leave the mask empty
+    ///   (legacy / heuristic candidate scoring).
+    /// - Length `NUM_TOTAL_ACTIONS` (267): full policy mask including domestic trade actions.
     pub fn legal_mask(&self, mask: &mut [bool]) {
-        debug_assert_eq!(mask.len(), NUM_ACTIONS);
+        debug_assert!(mask.len() == NUM_ACTIONS || mask.len() == NUM_TOTAL_ACTIONS);
         mask.iter_mut().for_each(|m| *m = false);
+        let full = mask.len() == NUM_TOTAL_ACTIONS;
         if matches!(self.phase, Phase::TradeCompose | Phase::TradeRespond | Phase::TradeConfirm) {
+            if full {
+                let mut dom = Vec::new();
+                self.push_domestic_legal(&mut dom);
+                for a in dom {
+                    mask[a] = true;
+                }
+            }
             return;
         }
         let seat = self.acting_seat();
@@ -471,6 +496,13 @@ impl Game {
                     }
                 }
                 self.dev_mask(seat, mask);
+                if full {
+                    let mut dom = Vec::new();
+                    self.push_domestic_legal(&mut dom);
+                    for a in dom {
+                        mask[a] = true;
+                    }
+                }
             }
             Phase::Discard => {
                 for r in 0..5 {
@@ -529,18 +561,21 @@ impl Game {
             Phase::TradeCompose => {
                 let d = self.domestic.as_ref().expect("compose needs trade");
                 out.push(A_TRADE_CANCEL);
-                for r in 0..5 {
-                    if d.can_inc_give(&self.hands, r) {
-                        out.push(A_TRADE_GIVE_INC + r);
-                    }
-                    if d.give[r] > 0 {
-                        out.push(A_TRADE_GIVE_DEC + r);
-                    }
-                    if d.can_inc_want(r) {
-                        out.push(A_TRADE_WANT_INC + r);
-                    }
-                    if d.want[r] > 0 {
-                        out.push(A_TRADE_WANT_DEC + r);
+                let edits_left = self.compose_edits < self.config.max_compose_edits;
+                if edits_left {
+                    for r in 0..5 {
+                        if d.can_inc_give(&self.hands, r) {
+                            out.push(A_TRADE_GIVE_INC + r);
+                        }
+                        if d.give[r] > 0 {
+                            out.push(A_TRADE_GIVE_DEC + r);
+                        }
+                        if d.can_inc_want(r) {
+                            out.push(A_TRADE_WANT_INC + r);
+                        }
+                        if d.want[r] > 0 {
+                            out.push(A_TRADE_WANT_DEC + r);
+                        }
                     }
                 }
                 if d.offer_ok() && d.can_hold_give(&self.hands) {
@@ -553,7 +588,7 @@ impl Game {
                     out.push(A_TRADE_ACCEPT);
                 }
                 out.push(A_TRADE_REJECT);
-                if self.hand_total(seat) > 0 {
+                if self.hand_total(seat) > 0 && d.counter_count < MAX_TRADE_COUNTERS {
                     out.push(A_DOMESTIC); // start counter-offer
                 }
             }
@@ -710,6 +745,7 @@ impl Game {
                 }
                 A_DOMESTIC => {
                     self.domestic = Some(DomesticTrade::new_compose(seat as u8));
+                    self.compose_edits = 0;
                     self.phase = Phase::TradeCompose;
                 }
                 _ => unreachable!(),
@@ -784,6 +820,9 @@ impl Game {
                 self.phase = Phase::Main;
             }
             a if self.phase == Phase::TradeCompose && (A_TRADE_GIVE_INC..NUM_TOTAL_ACTIONS).contains(&a) => {
+                if self.compose_edits >= self.config.max_compose_edits {
+                    return Err("compose edit cap".into());
+                }
                 let d = self.domestic.as_mut().expect("compose");
                 if (A_TRADE_GIVE_INC..A_TRADE_GIVE_DEC).contains(&a) {
                     d.give[a - A_TRADE_GIVE_INC] += 1;
@@ -794,6 +833,7 @@ impl Game {
                 } else {
                     d.want[a - A_TRADE_WANT_DEC] -= 1;
                 }
+                self.compose_edits = self.compose_edits.saturating_add(1);
             }
             A_TRADE_SUBMIT if self.phase == Phase::TradeCompose => {
                 let is_counter = self.domestic.as_ref().map(|d| d.is_counter).unwrap_or(false);
@@ -858,6 +898,7 @@ impl Game {
             A_DOMESTIC if self.phase == Phase::TradeRespond => {
                 let d = self.domestic.as_mut().unwrap();
                 d.start_counter(seat as u8);
+                self.compose_edits = 0;
                 self.phase = Phase::TradeCompose;
             }
             a if (A_TRADE_CONFIRM..A_TRADE_GIVE_INC).contains(&a) && self.phase == Phase::TradeConfirm => {

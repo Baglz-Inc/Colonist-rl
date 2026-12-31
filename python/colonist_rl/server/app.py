@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 
 from colonist_rl import catan_engine as ce
 from colonist_rl.eval.search import BotController, NetController, SearchController
+from colonist_rl.eval.trade import trade_advice
 from colonist_rl.models import gnn
 
 C = ce.constants()
@@ -170,6 +171,12 @@ def build_insights(game: ce.Game, focus: int, seats: list[str], search: dict | N
     if ports[focus][5]:
         port_labels.append("3:1 any")
 
+    advice = None
+    try:
+        advice = trade_advice(models.net, models.dev, game, focus)
+    except Exception:  # noqa: BLE001 — insights must not break the game
+        advice = None
+
     out = {
         "focus": focus,
         "source": source,
@@ -194,6 +201,7 @@ def build_insights(game: ce.Game, focus: int, seats: list[str], search: dict | N
         "resource_priority": prio,
         "valued_resource": RES[valued],
         "plan": plan,
+        "trade_advice": advice,
         "seats": seats,
     }
     return out

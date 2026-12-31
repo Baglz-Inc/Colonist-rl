@@ -8,7 +8,11 @@ use crate::topology::{topology, NUM_EDGES, NUM_TILES, NUM_VERTICES};
 pub const TILE_F: usize = 8;
 pub const VERTEX_F: usize = 22;
 pub const EDGE_F: usize = 5;
-pub const GLOBAL_F: usize = 114;
+/// Public global features before the domestic-trade block (`encode_global` writes these first).
+pub const GLOBAL_BASE_F: usize = 114;
+/// Domestic trade block appended to the global vector (open offer, draft bags, replies).
+pub const TRADE_F: usize = 40;
+pub const GLOBAL_F: usize = GLOBAL_BASE_F + TRADE_F;
 pub const PRIV_F: usize = 35;
 
 pub const TILE_LEN: usize = NUM_TILES * TILE_F;
@@ -156,7 +160,56 @@ pub fn encode_global(g: &Game, me: usize, out: &mut [f32]) {
     for r in 0..5 {
         w.push(g.trade_rate(me, r) as f32 / 4.0);
     }
+    debug_assert_eq!(w.i, GLOBAL_BASE_F, "global base feature count");
+    encode_trade(g, me, &mut w);
     debug_assert_eq!(w.i, GLOBAL_F, "global feature count");
+}
+
+/// Seat-relative domestic trade features (zeros when no trade is open).
+fn encode_trade(g: &Game, me: usize, w: &mut W<'_>) {
+    use crate::game::Phase;
+    use crate::trade::TradeReply;
+    let start = w.i;
+    let active = g.domestic.is_some();
+    w.flag(active);
+    w.flag(g.phase == Phase::TradeCompose);
+    w.flag(g.phase == Phase::TradeRespond);
+    w.flag(g.phase == Phase::TradeConfirm);
+    if let Some(d) = g.domestic.as_ref() {
+        w.flag(d.proposer as usize == me);
+        w.flag(d.composer as usize == me);
+        w.flag(d.is_counter);
+        w.push(g.domestic_offers as f32 / 3.0);
+        for r in 0..5 {
+            w.push(d.offer_give[r] as f32 / 4.0);
+        }
+        for r in 0..5 {
+            w.push(d.offer_want[r] as f32 / 4.0);
+        }
+        for r in 0..5 {
+            w.push(d.give[r] as f32 / 4.0);
+        }
+        for r in 0..5 {
+            w.push(d.want[r] as f32 / 4.0);
+        }
+        // Replies for relative seats 1..3 (proposer has no reply).
+        for k in 1..4 {
+            let s = (me + k) % 4;
+            let kind = match &d.replies[s] {
+                TradeReply::None => None,
+                TradeReply::Pending => Some(0),
+                TradeReply::Accept => Some(1),
+                TradeReply::Reject => Some(2),
+                TradeReply::Counter { .. } => Some(3),
+            };
+            w.one_hot(kind, 4);
+        }
+    } else {
+        for _ in 0..(TRADE_F - 4) {
+            w.push(0.0);
+        }
+    }
+    debug_assert_eq!(w.i - start, TRADE_F, "trade feature count");
 }
 
 /// Hidden information for the training-only critic.

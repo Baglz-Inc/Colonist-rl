@@ -9,11 +9,15 @@ from colonist_rl import catan_engine as ce
 
 C = ce.constants()
 T = ce.topology_arrays()
+POLICY_ACTIONS = C.get("POLICY_ACTIONS", C["NUM_TOTAL_ACTIONS"])
 
 
 def _action_perm(k: int) -> np.ndarray:
-    """perm[old_action] = new_action for symmetry k."""
-    perm = np.arange(C["NUM_ACTIONS"])
+    """perm[old_action] = new_action for symmetry k.
+
+    Domestic trade actions have no board geometry, so they stay fixed.
+    """
+    perm = np.arange(POLICY_ACTIONS)
     sv, se, st = T["sym_vertex"][k], T["sym_edge"][k], T["sym_tile"][k]
     for v in range(C["NUM_VERTICES"]):
         perm[C["A_SETTLE"] + v] = C["A_SETTLE"] + sv[v]
