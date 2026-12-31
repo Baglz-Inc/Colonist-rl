@@ -50,20 +50,49 @@ def click_robber(page) -> bool:
     return True
 
 
-def play_human_setup(page, limit: int = 40) -> None:
+def play_human_setup(page, limit: int = 120) -> None:
+    """Finish human setup placements (and wait through bot setup turns)."""
     for _ in range(limit):
-        page.wait_for_timeout(80)
+        page.wait_for_timeout(120)
         phase_el = page.locator(".actions .phase")
         if not phase_el.count():
-            # Bots may be moving.
-            if page.locator(".insights").count():
-                return
+            # Bots may be moving; keep waiting until PreRoll/Main or timeout.
+            meta = page.locator(".board-meta").first.inner_text() if page.locator(".board-meta").count() else ""
+            if "Human to act" in meta or "to act" in meta.lower():
+                # Wait for action panel to appear.
+                page.wait_for_timeout(150)
+                continue
             continue
         phase = phase_el.inner_text()
         if "SetupSettlement" in phase and click_legal_settle(page):
             continue
         if "SetupRoad" in phase and click_legal_road(page):
             continue
+        # Setup done — human has a normal action (often Roll).
+        break
+
+
+def ensure_hand_has_cards(page, limit: int = 40) -> None:
+    """If still in setup or empty hand, advance until the tray shows cards or Main/PreRoll."""
+    for _ in range(limit):
+        page.wait_for_timeout(100)
+        tray = page.locator(".your-hand .total-n")
+        if tray.count():
+            try:
+                if int(tray.first.inner_text().strip()) > 0:
+                    return
+            except ValueError:
+                pass
+        phase_el = page.locator(".actions .phase")
+        if not phase_el.count():
+            continue
+        phase = phase_el.inner_text()
+        if "SetupSettlement" in phase and click_legal_settle(page):
+            continue
+        if "SetupRoad" in phase and click_legal_road(page):
+            continue
+        if "PreRoll" in phase or "Main" in phase:
+            return
         break
 
 
@@ -86,14 +115,18 @@ def main() -> None:
         page.get_by_role("button", name="Start game").click()
         page.wait_for_selector(".game-shell", timeout=20000)
         play_human_setup(page)
+        ensure_hand_has_cards(page)
         # Wait for insights panel data.
         for _ in range(40):
             if page.locator(".insight-block").count() >= 2:
                 break
             page.wait_for_timeout(250)
-        page.wait_for_timeout(800)
+        page.wait_for_selector(".your-hand", timeout=10000)
+        page.wait_for_timeout(500)
         page.screenshot(path=str(DOCS / "web-app.png"), full_page=True)
         page.screenshot(path=str(ART / "web-app.png"), full_page=True)
+        page.locator(".your-hand").screenshot(path=str(DOCS / "your-hand.png"))
+        page.locator(".your-hand").screenshot(path=str(ART / "your-hand.png"))
         page.locator(".insights").screenshot(path=str(DOCS / "insights-panel.png"))
         page.locator(".insights").screenshot(path=str(ART / "insights-panel.png"))
 

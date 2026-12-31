@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 use catan_bots::insights::{self, InsightConfig};
 use catan_bots::params::{self, Params};
 use catan_bots::search::{self, SearchConfig};
@@ -591,6 +593,8 @@ impl PyGame {
             "tile_res": g.board.tile_res,
             "tile_num": g.board.tile_num,
             "ports": g.board.ports,
+            "ports_owned": g.ports_owned,
+            "dev_bought_this_turn": g.dev_bought_this_turn,
             "dev_deck_left": g.dev_deck.len(),
             "domestic_offers": g.domestic_offers,
             "domestic": g.domestic.as_ref().map(|d| serde_json::json!({
