@@ -1,10 +1,12 @@
-//! 4-player base Colonist rules: setup, dice, robber, building, dev cards, bank and harbor trades.
+//! 4-player base Colonist rules: setup, dice, robber, building, dev cards, bank / harbor trades,
+//! and domestic (player-to-player) trades.
 
 use crate::action::*;
 use crate::board::*;
 use crate::rng::Rng;
 use crate::topology::{topology, NUM_EDGES, NUM_TILES, NUM_VERTICES};
 use crate::tracker::Tracker;
+use crate::trade::{DomesticTrade, TradeReply};
 use serde::{Deserialize, Serialize};
 
 pub const KNIGHT: usize = 0;
@@ -37,9 +39,16 @@ pub enum Phase {
     RoadBuilding,
     YearOfPlenty,
     Monopoly,
+    /// Current composer edits give / want bags.
+    TradeCompose,
+    /// One opponent replies to the open offer (accept / reject / counter).
+    TradeRespond,
+    /// Proposer confirms with one accepting partner or cancels.
+    TradeConfirm,
     GameOver,
 }
 
+/// Phases that the observation one-hot uses. Trade phases map to `Main` so `GLOBAL_F` stays fixed.
 pub const PHASES: [Phase; 11] = [
     Phase::SetupSettlement,
     Phase::SetupRoad,
@@ -64,15 +73,28 @@ pub struct Config {
     /// Main-phase actions allowed in one turn before only ending the turn stays legal (0 = no cap).
     #[serde(default = "default_turn_actions")]
     pub max_turn_actions: u16,
+    /// Allow domestic player-to-player trades. Training VecEnv turns this off.
+    #[serde(default = "default_player_trade")]
+    pub player_trade: bool,
 }
 
 fn default_turn_actions() -> u16 {
     MAX_TURN_ACTIONS
 }
 
+fn default_player_trade() -> bool {
+    true
+}
+
 impl Default for Config {
     fn default() -> Self {
-        Config { friendly_robber: false, max_turns: 1000, vp_to_win: 10, max_turn_actions: MAX_TURN_ACTIONS }
+        Config {
+            friendly_robber: false,
+            max_turns: 1000,
+            vp_to_win: 10,
+            max_turn_actions: MAX_TURN_ACTIONS,
+            player_trade: true,
+        }
     }
 }
 
@@ -140,6 +162,12 @@ pub struct Game {
     pub building_vp: [u8; 4],
     /// Harbor kinds that each seat can use, kept in step with `buildings`.
     pub ports_owned: [[bool; 6]; 4],
+    /// Open domestic trade, if any.
+    #[serde(default)]
+    pub domestic: Option<DomesticTrade>,
+    /// Domestic offers opened by the current player this turn.
+    #[serde(default)]
+    pub domestic_offers: u8,
 }
 
 impl Game {
@@ -203,6 +231,8 @@ impl Game {
             history: Vec::new(),
             building_vp: [0; 4],
             ports_owned: [[false; 6]; 4],
+            domestic: None,
+            domestic_offers: 0,
         }
     }
 
@@ -230,10 +260,23 @@ impl Game {
 
     /// The seat that must choose the next action.
     pub fn acting_seat(&self) -> usize {
-        if self.phase == Phase::Discard {
-            self.discard_seat as usize
-        } else {
-            self.current as usize
+        match self.phase {
+            Phase::Discard => self.discard_seat as usize,
+            Phase::TradeCompose => self.domestic.as_ref().map(|d| d.composer as usize).unwrap_or(self.current as usize),
+            Phase::TradeRespond => {
+                let d = self.domestic.as_ref().expect("trade respond needs state");
+                d.next_pending_after(d.proposer as usize).unwrap_or(d.proposer as usize)
+            }
+            Phase::TradeConfirm => self.domestic.as_ref().map(|d| d.proposer as usize).unwrap_or(self.current as usize),
+            _ => self.current as usize,
+        }
+    }
+
+    /// Phase index used in the public observation (trade phases count as Main).
+    pub fn obs_phase(&self) -> Phase {
+        match self.phase {
+            Phase::TradeCompose | Phase::TradeRespond | Phase::TradeConfirm => Phase::Main,
+            p => p,
         }
     }
 
@@ -359,9 +402,13 @@ impl Game {
         out
     }
 
+    /// Policy / network legal mask (`NUM_ACTIONS` = 239). Domestic trade actions are omitted.
     pub fn legal_mask(&self, mask: &mut [bool]) {
         debug_assert_eq!(mask.len(), NUM_ACTIONS);
         mask.iter_mut().for_each(|m| *m = false);
+        if matches!(self.phase, Phase::TradeCompose | Phase::TradeRespond | Phase::TradeConfirm) {
+            return;
+        }
         let seat = self.acting_seat();
         let topo = topology();
         if self.phase == Phase::Main && self.config.max_turn_actions > 0 && self.turn_actions >= self.config.max_turn_actions {
@@ -461,6 +508,66 @@ impl Game {
                     mask[A_CHOOSE + r] = true;
                 }
             }
+            Phase::TradeCompose | Phase::TradeRespond | Phase::TradeConfirm => {}
+        }
+    }
+
+    fn push_domestic_legal(&self, out: &mut Vec<usize>) {
+        if !self.config.player_trade {
+            return;
+        }
+        let seat = self.acting_seat();
+        match self.phase {
+            Phase::Main => {
+                if self.domestic_offers < MAX_DOMESTIC_OFFERS
+                    && self.hand_total(seat) > 0
+                    && !(self.config.max_turn_actions > 0 && self.turn_actions >= self.config.max_turn_actions)
+                {
+                    out.push(A_DOMESTIC);
+                }
+            }
+            Phase::TradeCompose => {
+                let d = self.domestic.as_ref().expect("compose needs trade");
+                out.push(A_TRADE_CANCEL);
+                for r in 0..5 {
+                    if d.can_inc_give(&self.hands, r) {
+                        out.push(A_TRADE_GIVE_INC + r);
+                    }
+                    if d.give[r] > 0 {
+                        out.push(A_TRADE_GIVE_DEC + r);
+                    }
+                    if d.can_inc_want(r) {
+                        out.push(A_TRADE_WANT_INC + r);
+                    }
+                    if d.want[r] > 0 {
+                        out.push(A_TRADE_WANT_DEC + r);
+                    }
+                }
+                if d.offer_ok() && d.can_hold_give(&self.hands) {
+                    out.push(A_TRADE_SUBMIT);
+                }
+            }
+            Phase::TradeRespond => {
+                let d = self.domestic.as_ref().expect("respond needs trade");
+                if (0..5).all(|r| self.hands[seat][r] >= d.offer_want[r]) {
+                    out.push(A_TRADE_ACCEPT);
+                }
+                out.push(A_TRADE_REJECT);
+                if self.hand_total(seat) > 0 {
+                    out.push(A_DOMESTIC); // start counter-offer
+                }
+            }
+            Phase::TradeConfirm => {
+                out.push(A_TRADE_CANCEL);
+                let d = self.domestic.as_ref().expect("confirm needs trade");
+                let partners = d.confirmable_partners(&self.hands);
+                for &p in &partners {
+                    let rel = (p + 4 - d.proposer as usize) % 4;
+                    debug_assert!((1..=3).contains(&rel));
+                    out.push(A_TRADE_CONFIRM + rel - 1);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -485,16 +592,23 @@ impl Game {
     pub fn legal_actions(&self) -> Vec<usize> {
         let mut mask = [false; NUM_ACTIONS];
         self.legal_mask(&mut mask);
-        (0..NUM_ACTIONS).filter(|&a| mask[a]).collect()
+        let mut out: Vec<usize> = (0..NUM_ACTIONS).filter(|&a| mask[a]).collect();
+        self.push_domestic_legal(&mut out);
+        out
     }
 
     pub fn is_legal(&self, action: usize) -> bool {
-        if action >= NUM_ACTIONS {
+        if action < NUM_ACTIONS {
+            let mut mask = [false; NUM_ACTIONS];
+            self.legal_mask(&mut mask);
+            return mask[action];
+        }
+        if action >= NUM_TOTAL_ACTIONS {
             return false;
         }
-        let mut mask = [false; NUM_ACTIONS];
-        self.legal_mask(&mut mask);
-        mask[action]
+        let mut out = Vec::new();
+        self.push_domestic_legal(&mut out);
+        out.contains(&action)
     }
 
     // ----- Transitions -----
@@ -594,8 +708,15 @@ impl Game {
                     self.pay(seat, &cost);
                     self.receive(seat, get, 1);
                 }
+                A_DOMESTIC => {
+                    self.domestic = Some(DomesticTrade::new_compose(seat as u8));
+                    self.phase = Phase::TradeCompose;
+                }
                 _ => unreachable!(),
             },
+            Phase::TradeCompose | Phase::TradeRespond | Phase::TradeConfirm => {
+                self.apply_domestic(seat, action)?;
+            }
             Phase::Discard => {
                 let r = action - A_DISCARD;
                 let mut cost = [0u8; 5];
@@ -653,6 +774,130 @@ impl Game {
             self.history.push(step);
         }
         self.check_win();
+        Ok(())
+    }
+
+    fn apply_domestic(&mut self, seat: usize, action: usize) -> Result<(), String> {
+        match action {
+            A_TRADE_CANCEL => {
+                self.domestic = None;
+                self.phase = Phase::Main;
+            }
+            a if self.phase == Phase::TradeCompose && (A_TRADE_GIVE_INC..NUM_TOTAL_ACTIONS).contains(&a) => {
+                let d = self.domestic.as_mut().expect("compose");
+                if (A_TRADE_GIVE_INC..A_TRADE_GIVE_DEC).contains(&a) {
+                    d.give[a - A_TRADE_GIVE_INC] += 1;
+                } else if (A_TRADE_GIVE_DEC..A_TRADE_WANT_INC).contains(&a) {
+                    d.give[a - A_TRADE_GIVE_DEC] -= 1;
+                } else if (A_TRADE_WANT_INC..A_TRADE_WANT_DEC).contains(&a) {
+                    d.want[a - A_TRADE_WANT_INC] += 1;
+                } else {
+                    d.want[a - A_TRADE_WANT_DEC] -= 1;
+                }
+            }
+            A_TRADE_SUBMIT if self.phase == Phase::TradeCompose => {
+                let is_counter = self.domestic.as_ref().map(|d| d.is_counter).unwrap_or(false);
+                if is_counter {
+                    let (give, want) = {
+                        let d = self.domestic.as_ref().unwrap();
+                        (d.give, d.want)
+                    };
+                    let composer = seat;
+                    let d = self.domestic.as_mut().unwrap();
+                    d.replies[composer] = TradeReply::Counter { give, want };
+                    d.composer = d.proposer;
+                    d.give = [0; 5];
+                    d.want = [0; 5];
+                    d.is_counter = false;
+                    if d.all_replied() {
+                        self.phase = Phase::TradeConfirm;
+                    } else {
+                        self.phase = Phase::TradeRespond;
+                    }
+                } else {
+                    {
+                        let d = self.domestic.as_mut().unwrap();
+                        d.offer_give = d.give;
+                        d.offer_want = d.want;
+                        for s in 0..4 {
+                            d.replies[s] = if s == d.proposer as usize {
+                                TradeReply::None
+                            } else {
+                                TradeReply::Pending
+                            };
+                        }
+                    }
+                    self.domestic_offers = self.domestic_offers.saturating_add(1);
+                    self.phase = Phase::TradeRespond;
+                }
+            }
+            A_TRADE_ACCEPT if self.phase == Phase::TradeRespond => {
+                let want = self.domestic.as_ref().unwrap().offer_want;
+                if !(0..5).all(|r| self.hands[seat][r] >= want[r]) {
+                    return Err("accept without cards".into());
+                }
+                let d = self.domestic.as_mut().unwrap();
+                d.replies[seat] = TradeReply::Accept;
+                if d.all_replied() {
+                    self.phase = Phase::TradeConfirm;
+                }
+            }
+            A_TRADE_REJECT if self.phase == Phase::TradeRespond => {
+                self.domestic.as_mut().unwrap().replies[seat] = TradeReply::Reject;
+                let done = self.domestic.as_ref().unwrap().all_replied();
+                if done {
+                    let empty = self.domestic.as_ref().unwrap().confirmable_partners(&self.hands).is_empty();
+                    if empty {
+                        self.domestic = None;
+                        self.phase = Phase::Main;
+                    } else {
+                        self.phase = Phase::TradeConfirm;
+                    }
+                }
+            }
+            A_DOMESTIC if self.phase == Phase::TradeRespond => {
+                let d = self.domestic.as_mut().unwrap();
+                d.start_counter(seat as u8);
+                self.phase = Phase::TradeCompose;
+            }
+            a if (A_TRADE_CONFIRM..A_TRADE_GIVE_INC).contains(&a) && self.phase == Phase::TradeConfirm => {
+                let proposer = self.domestic.as_ref().unwrap().proposer as usize;
+                let rel = a - A_TRADE_CONFIRM + 1;
+                let partner = (proposer + rel) % 4;
+                let (p_give, p_get) = {
+                    let d = self.domestic.as_ref().unwrap();
+                    match &d.replies[partner] {
+                        TradeReply::Accept => (d.offer_give, d.offer_want),
+                        TradeReply::Counter { give, want } => (*want, *give),
+                        _ => return Err("confirm partner not available".into()),
+                    }
+                };
+                self.exchange_player_trade(proposer, partner, &p_give, &p_get)?;
+                self.domestic = None;
+                self.phase = Phase::Main;
+            }
+            _ => return Err(format!("bad domestic action {action}")),
+        }
+        Ok(())
+    }
+
+    /// Move `a_gives` from `a` to `b` and `b_gives` from `b` to `a`. Updates the card tracker.
+    pub fn exchange_player_trade(&mut self, a: usize, b: usize, a_gives: &[u8; 5], b_gives: &[u8; 5]) -> Result<(), String> {
+        for r in 0..5 {
+            if self.hands[a][r] < a_gives[r] || self.hands[b][r] < b_gives[r] {
+                return Err("trade exceeds hand".into());
+            }
+        }
+        for r in 0..5 {
+            self.hands[a][r] = self.hands[a][r] - a_gives[r] + b_gives[r];
+            self.hands[b][r] = self.hands[b][r] - b_gives[r] + a_gives[r];
+        }
+        self.tracker.spend(a, a_gives);
+        self.tracker.spend(b, b_gives);
+        for r in 0..5 {
+            self.tracker.gain(a, r, b_gives[r]);
+            self.tracker.gain(b, r, a_gives[r]);
+        }
         Ok(())
     }
 
@@ -843,6 +1088,8 @@ impl Game {
 
     fn end_turn(&mut self) {
         self.turn_actions = 0;
+        self.domestic_offers = 0;
+        self.domestic = None;
         self.dev_bought_this_turn = [0; 5];
         self.dev_played_this_turn = false;
         self.rolled = false;

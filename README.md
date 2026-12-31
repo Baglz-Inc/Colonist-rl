@@ -21,7 +21,7 @@ A Catan simulator, a set of strategy bots, and a reinforcement-learning (RL) age
 The engine uses base Catan rules as Colonist plays them, with 4 players:
 
 - Setup in snake order. The second settlement gives its resources.
-- Bank and harbor trades. Player-to-player trades are not in the action space.
+- Bank and harbor trades (4:1 / 3:1 / 2:1). Domestic player-to-player trades: the current player may propose an offer, the others may accept, reject, or counter, and the proposer confirms with one partner or cancels.
 - Discard half of the cards on a 7 when a player holds more than 7 cards.
 - Development deck of 14 knights, 5 VP cards, 2 road building, 2 year of plenty, and 2 monopoly. A player can play 1 card for each turn, but not a card bought in the same turn.
 - Longest Road (5 or more) and Largest Army (3 or more knights) give 2 VP each.
@@ -53,11 +53,14 @@ Do not use `cargo build` on the whole workspace. The `catan-py` crate links only
 
 ```bash
 cargo test --release -p catan-core
+cargo test --release -p catan-bots
 python -m pytest
-cd web && npm run onnx-parity
+cd web && npm run lint && npm run build
 ```
 
-The Rust tests include a fuzz test of 10,000 random games. The Python tests cover the bindings, the model, the symmetry augmentation, GAE, search, and the dataset validator.
+GitHub Actions runs the same Rust, Python (uv + maturin), and web lint/build checks on each pull request.
+
+The Rust tests include a fuzz test of 10,000 random games and domestic-trade rule tests. The Python tests cover the bindings, the model, the symmetry augmentation, GAE, search, and the dataset validator.
 
 ## Strategy experiments
 
@@ -187,6 +190,7 @@ cd web && npm run dev
 Open the address that Vite shows. Select a tier or "Human" for each seat, then select **Start**. The UI shows these items:
 
 - the board, with the legal moves marked;
+- a player-trade panel to build offers, answer incoming offers (accept / reject / counter), and confirm a partner;
 - the win chance of each seat, from the value network, as a bar and as a graph over the game. When a human plays, the estimate uses only the information that the human can see;
 - the top 3 moves of the network (you can turn this off);
 - the look-ahead result for each Grandmaster move;
@@ -235,6 +239,7 @@ The public README of the dataset does not give the full schema. All assumptions 
 
 ## Limits
 
-- Player-to-player trades are not in the action space. Colonist players trade often, so the agent does not play the full Colonist game yet.
+- Domestic trades use engine actions above the 239-action policy head. The Hard / Grandmaster network never proposes trades; when only trade replies are legal, those seats use the heuristic bot. Retrain the policy with trade actions in the head if you want the network to trade on its own.
 - The Grandmaster look-ahead uses the Medium bot to finish turns, not the network.
 - The training runs in this repository are short runs on one laptop. Longer runs will give a stronger agent.
+- Training `VecEnv` games keep `player_trade` off so the imitation / PPO masks stay inside the 239 policy actions.

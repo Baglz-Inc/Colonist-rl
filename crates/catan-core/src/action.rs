@@ -1,4 +1,9 @@
 //! Flat action space. A choice with many parts is a sequence of single-step actions.
+//!
+//! Indices `0 .. NUM_ACTIONS` are the policy / network action space (239). Domestic
+//! player-to-player trade actions start at `A_DOMESTIC` and are not part of the trained
+//! policy head. Heuristic bots and the UI use them; Hard / Grandmaster fall back to the
+//! heuristic layer when only trade actions are legal.
 
 use crate::board::RES_NAMES;
 use crate::topology::{NUM_EDGES, NUM_TILES, NUM_VERTICES};
@@ -21,7 +26,29 @@ pub const A_PLAY_MONOPOLY: usize = A_PLAY_YEAR_OF_PLENTY + 1;
 pub const A_CHOOSE: usize = A_PLAY_MONOPOLY + 1;
 pub const A_ROLL: usize = A_CHOOSE + 5;
 pub const A_END_TURN: usize = A_ROLL + 1;
+/// Size of the trained policy / observation mask. Do not change without retraining.
 pub const NUM_ACTIONS: usize = A_END_TURN + 1;
+
+// ----- Domestic (player-to-player) trade actions (outside the policy head) -----
+
+/// Open a domestic trade compose panel (Main) or start a counter-offer (TradeRespond).
+pub const A_DOMESTIC: usize = NUM_ACTIONS;
+pub const A_TRADE_CANCEL: usize = A_DOMESTIC + 1;
+pub const A_TRADE_SUBMIT: usize = A_DOMESTIC + 2;
+pub const A_TRADE_ACCEPT: usize = A_DOMESTIC + 3;
+pub const A_TRADE_REJECT: usize = A_DOMESTIC + 4;
+/// Confirm with relative partner offset 0..=2 (next seats in turn order that may accept).
+pub const A_TRADE_CONFIRM: usize = A_DOMESTIC + 5;
+pub const A_TRADE_GIVE_INC: usize = A_TRADE_CONFIRM + 3;
+pub const A_TRADE_GIVE_DEC: usize = A_TRADE_GIVE_INC + 5;
+pub const A_TRADE_WANT_INC: usize = A_TRADE_GIVE_DEC + 5;
+pub const A_TRADE_WANT_DEC: usize = A_TRADE_WANT_INC + 5;
+pub const NUM_TOTAL_ACTIONS: usize = A_TRADE_WANT_DEC + 5;
+
+/// Max resource cards on one side of a domestic offer.
+pub const MAX_TRADE_SIDE: u8 = 4;
+/// Max domestic offers the current player may open in one turn.
+pub const MAX_DOMESTIC_OFFERS: u8 = 3;
 
 pub fn trade_index(give: usize, get: usize) -> usize {
     debug_assert!(give != get);
@@ -34,6 +61,14 @@ pub fn trade_parts(action: usize) -> (usize, usize) {
     let j = i % 4;
     let get = if j >= give { j + 1 } else { j };
     (give, get)
+}
+
+pub fn is_policy_action(action: usize) -> bool {
+    action < NUM_ACTIONS
+}
+
+pub fn is_domestic_action(action: usize) -> bool {
+    (A_DOMESTIC..NUM_TOTAL_ACTIONS).contains(&action)
 }
 
 pub fn describe(action: usize) -> String {
@@ -56,8 +91,39 @@ pub fn describe(action: usize) -> String {
         a if a < A_ROLL => format!("choose {}", RES_NAMES[a - A_CHOOSE]),
         A_ROLL => "roll".into(),
         A_END_TURN => "end turn".into(),
+        A_DOMESTIC => "domestic trade".into(),
+        A_TRADE_CANCEL => "cancel trade".into(),
+        A_TRADE_SUBMIT => "submit trade".into(),
+        A_TRADE_ACCEPT => "accept trade".into(),
+        A_TRADE_REJECT => "reject trade".into(),
+        a if (A_TRADE_CONFIRM..A_TRADE_GIVE_INC).contains(&a) => {
+            format!("confirm trade +{}", a - A_TRADE_CONFIRM + 1)
+        }
+        a if (A_TRADE_GIVE_INC..A_TRADE_GIVE_DEC).contains(&a) => {
+            format!("offer +give {}", RES_NAMES[a - A_TRADE_GIVE_INC])
+        }
+        a if (A_TRADE_GIVE_DEC..A_TRADE_WANT_INC).contains(&a) => {
+            format!("offer -give {}", RES_NAMES[a - A_TRADE_GIVE_DEC])
+        }
+        a if (A_TRADE_WANT_INC..A_TRADE_WANT_DEC).contains(&a) => {
+            format!("offer +want {}", RES_NAMES[a - A_TRADE_WANT_INC])
+        }
+        a if (A_TRADE_WANT_DEC..NUM_TOTAL_ACTIONS).contains(&a) => {
+            format!("offer -want {}", RES_NAMES[a - A_TRADE_WANT_DEC])
+        }
         _ => format!("invalid({action})"),
     }
+}
+
+/// True when both sides have at least one card, no resource appears on both sides, and each
+/// side is within `MAX_TRADE_SIDE`.
+pub fn offer_shape_ok(give: &[u8; 5], want: &[u8; 5]) -> bool {
+    let gs: u8 = give.iter().sum();
+    let ws: u8 = want.iter().sum();
+    if gs == 0 || ws == 0 || gs > MAX_TRADE_SIDE || ws > MAX_TRADE_SIDE {
+        return false;
+    }
+    (0..5).all(|r| give[r] == 0 || want[r] == 0)
 }
 
 #[cfg(test)]
@@ -78,5 +144,20 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 20);
+    }
+
+    #[test]
+    fn policy_size_stable() {
+        assert_eq!(NUM_ACTIONS, 239);
+        assert!(NUM_TOTAL_ACTIONS > NUM_ACTIONS);
+        assert_eq!(A_DOMESTIC, NUM_ACTIONS);
+    }
+
+    #[test]
+    fn offer_shape_rules() {
+        assert!(offer_shape_ok(&[1, 0, 0, 0, 0], &[0, 1, 0, 0, 0]));
+        assert!(!offer_shape_ok(&[0, 0, 0, 0, 0], &[0, 1, 0, 0, 0]));
+        assert!(!offer_shape_ok(&[1, 0, 0, 0, 0], &[1, 0, 0, 0, 0]));
+        assert!(!offer_shape_ok(&[5, 0, 0, 0, 0], &[0, 1, 0, 0, 0]));
     }
 }

@@ -68,7 +68,7 @@ function Lobby(p: {
   meta: Meta; seats: string[]; setSeats: (s: string[]) => void; hints: boolean; setHints: (b: boolean) => void
   delay: number; setDelay: (d: number) => void; start: () => void
 }) {
-  const options = ['Human', ...p.meta.tiers, ...p.meta.bots.filter((b) => !['Random'].includes(b))]
+  const options = Array.from(new Set(['Human', ...p.meta.tiers, ...p.meta.bots.filter((b) => !['Random'].includes(b))]))
   return (
     <section className="lobby">
       <h2>Seats</h2>
@@ -133,6 +133,82 @@ function Players({ state, seats, acting }: { state: Frame['state']; seats: strin
   )
 }
 
+function bagLabel(bag: number[]) {
+  const parts = bag.map((n, i) => (n > 0 ? `${n} ${RES[i]}` : null)).filter(Boolean)
+  return parts.length ? parts.join(', ') : 'nothing'
+}
+
+function TradePanel({ meta, msg, act }: { meta: Meta; msg: StateMsg; act: (a: number) => void }) {
+  const C = meta.constants
+  const legal = msg.legal
+  const phase = msg.state.phase
+  const dom = msg.state.domestic
+  const btn = (a: number, label: string) => legal.includes(a) && <button key={a} onClick={() => act(a)}>{label}</button>
+  const trading = phase === 'TradeCompose' || phase === 'TradeRespond' || phase === 'TradeConfirm' || legal.includes(C.A_DOMESTIC)
+  if (!trading) return null
+  return (
+    <div className="trade-panel">
+      <div className="phase">Player trade</div>
+      {phase === 'Main' && btn(C.A_DOMESTIC, 'Propose trade')}
+      {dom && (phase === 'TradeRespond' || phase === 'TradeConfirm') && (
+        <div className="trade-offer">
+          Seat {dom.proposer + 1} offers {bagLabel(dom.offer_give)} for {bagLabel(dom.offer_want)}
+          <div className="trade-replies">
+            {dom.replies.map((r, i) => (
+              i === dom.proposer ? null : (
+                <span key={i} className={`reply ${r.kind}`}>
+                  {msg.seats[i]}: {r.kind}{r.kind === 'counter' ? ` (${bagLabel(r.give || [])} for ${bagLabel(r.want || [])})` : ''}
+                </span>
+              )
+            ))}
+          </div>
+        </div>
+      )}
+      {phase === 'TradeCompose' && dom && (
+        <>
+          <div className="trade-draft">
+            You give: {bagLabel(dom.give)} · You want: {bagLabel(dom.want)}
+            {dom.is_counter ? ' (counter-offer)' : ''}
+          </div>
+          <div className="row">Give: {RES.map((name, r) => (
+            <span key={`g${r}`} className="trade-adj">
+              {btn(C.A_TRADE_GIVE_DEC + r, `−${name}`)}
+              {btn(C.A_TRADE_GIVE_INC + r, `+${name}`)}
+            </span>
+          ))}</div>
+          <div className="row">Want: {RES.map((name, r) => (
+            <span key={`w${r}`} className="trade-adj">
+              {btn(C.A_TRADE_WANT_DEC + r, `−${name}`)}
+              {btn(C.A_TRADE_WANT_INC + r, `+${name}`)}
+            </span>
+          ))}</div>
+          <div className="row">
+            {btn(C.A_TRADE_SUBMIT, 'Submit offer')}
+            {btn(C.A_TRADE_CANCEL, 'Cancel')}
+          </div>
+        </>
+      )}
+      {phase === 'TradeRespond' && (
+        <div className="row">
+          {btn(C.A_TRADE_ACCEPT, 'Accept')}
+          {btn(C.A_TRADE_REJECT, 'Reject')}
+          {btn(C.A_DOMESTIC, 'Counter-offer')}
+        </div>
+      )}
+      {phase === 'TradeConfirm' && (
+        <div className="row">
+          {[0, 1, 2].map((k) => {
+            const a = C.A_TRADE_CONFIRM + k
+            const partner = (msg.acting + k + 1) % 4
+            return btn(a, `Confirm with ${msg.seats[partner]}`)
+          })}
+          {btn(C.A_TRADE_CANCEL, 'Cancel trade')}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function ActionPanel({ meta, msg, act }: { meta: Meta; msg: StateMsg; act: (a: number) => void }) {
   const C = meta.constants
   const legal = msg.legal
@@ -142,18 +218,22 @@ function ActionPanel({ meta, msg, act }: { meta: Meta; msg: StateMsg; act: (a: n
   const trades = range(C.A_TRADE, C.A_BUY_DEV)
   const phase = msg.state.phase
   const chooseLabel = phase === 'Monopoly' ? 'monopoly' : 'take'
+  const inDomestic = phase === 'TradeCompose' || phase === 'TradeRespond' || phase === 'TradeConfirm'
   return (
     <div className="actions">
       <div className="phase">Your move · {phase}{phase === 'Discard' ? ` (${msg.state.discard_left[seat]} left)` : ''}</div>
-      <div className="row">
-        {btn(C.A_ROLL, 'Roll dice')}
-        {btn(C.A_BUY_DEV, 'Buy dev card')}
-        {btn(C.A_KNIGHT, 'Play knight')}
-        {btn(C.A_PLAY_ROAD_BUILDING, 'Play road building')}
-        {btn(C.A_PLAY_YEAR_OF_PLENTY, 'Play year of plenty')}
-        {btn(C.A_PLAY_MONOPOLY, 'Play monopoly')}
-        {btn(C.A_END_TURN, 'End turn')}
-      </div>
+      {!inDomestic && (
+        <div className="row">
+          {btn(C.A_ROLL, 'Roll dice')}
+          {btn(C.A_BUY_DEV, 'Buy dev card')}
+          {btn(C.A_KNIGHT, 'Play knight')}
+          {btn(C.A_PLAY_ROAD_BUILDING, 'Play road building')}
+          {btn(C.A_PLAY_YEAR_OF_PLENTY, 'Play year of plenty')}
+          {btn(C.A_PLAY_MONOPOLY, 'Play monopoly')}
+          {btn(C.A_END_TURN, 'End turn')}
+        </div>
+      )}
+      <TradePanel meta={meta} msg={msg} act={act} />
       {range(C.A_DISCARD, C.A_TRADE).length > 0 && (
         <div className="row">Discard: {range(C.A_DISCARD, C.A_TRADE).map((a) => btn(a, RES[a - C.A_DISCARD]))}</div>
       )}

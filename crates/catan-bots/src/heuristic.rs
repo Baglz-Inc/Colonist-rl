@@ -3,6 +3,7 @@ use catan_core::action::*;
 use catan_core::board::*;
 use catan_core::game::*;
 use catan_core::topology::{topology, NUM_EDGES, NUM_VERTICES};
+use catan_core::trade::TradeReply;
 use catan_core::{Game, Phase, Rng, NUM_ACTIONS};
 
 const NEG: f32 = -1e9;
@@ -382,8 +383,149 @@ impl<'a> Ctx<'a> {
                 return a;
             }
         }
+        if g.config.player_trade && g.domestic_offers < MAX_DOMESTIC_OFFERS {
+            if let Some(a) = self.consider_domestic_open(&cands, rng) {
+                return a;
+            }
+        }
         let _ = rng;
         A_END_TURN
+    }
+
+    fn res_value(&self, r: usize) -> f32 {
+        self.p.res_weight[r] * (1.0 + 0.35 * self.scarcity[r])
+    }
+
+    fn bag_value(&self, bag: &[u8; 5]) -> f32 {
+        (0..5).map(|r| bag[r] as f32 * self.res_value(r)).sum()
+    }
+
+    /// Open a domestic trade when a bank trade cannot finish the top build and a 1:1 swap helps.
+    fn consider_domestic_open(&self, cands: &[Candidate], rng: &mut Rng) -> Option<usize> {
+        let g = self.g;
+        if !g.legal_actions().contains(&A_DOMESTIC) {
+            return None;
+        }
+        let top = cands.first()?;
+        let missing = self.missing(&top.cost);
+        if missing.iter().sum::<u8>() == 0 {
+            return None;
+        }
+        let h = g.hands[self.me];
+        let surplus_r = (0..5)
+            .filter(|&r| h[r] > top.cost[r] && missing[r] == 0)
+            .max_by(|&a, &b| (h[a] as f32 * self.res_value(a)).total_cmp(&(h[b] as f32 * self.res_value(b))))?;
+        let need_r = (0..5).filter(|&r| missing[r] > 0).max_by(|&a, &b| self.res_value(a).total_cmp(&self.res_value(b)))?;
+        // Prefer domestic when bank rate is harsh and someone might hold the card.
+        let bank_ok = self.trade_toward(&top.cost, &top.cost).is_some();
+        if bank_ok && rng.unit() < 0.7 {
+            return None;
+        }
+        if h[surplus_r] == 0 {
+            return None;
+        }
+        let _ = (surplus_r, need_r);
+        Some(A_DOMESTIC)
+    }
+
+    fn domestic_compose(&self, rng: &mut Rng) -> usize {
+        let g = self.g;
+        let legal = g.legal_actions();
+        let d = g.domestic.as_ref().expect("compose");
+        if legal.contains(&A_TRADE_SUBMIT) && d.offer_ok() {
+            // Submit once the draft is a sensible 1–2 card swap toward a build, else keep editing.
+            let cands = self.candidates();
+            let top = cands.first().map(|c| c.cost).unwrap_or([0; 5]);
+            let miss = self.missing(&top);
+            let helps = (0..5).any(|r| d.want[r] > 0 && miss[r] > 0);
+            let gives_surplus = (0..5).any(|r| d.give[r] > 0 && self.g.hands[self.me][r] > top[r]);
+            if (helps && gives_surplus) || (d.is_counter && self.bag_value(&d.want) + 0.05 >= self.bag_value(&d.give)) {
+                return A_TRADE_SUBMIT;
+            }
+        }
+        // Grow the draft toward missing / surplus.
+        let cands = self.candidates();
+        let top = cands.first().map(|c| c.cost).unwrap_or([0; 5]);
+        let miss = self.missing(&top);
+        for r in 0..5 {
+            if miss[r] > 0 && legal.contains(&(A_TRADE_WANT_INC + r)) {
+                return A_TRADE_WANT_INC + r;
+            }
+        }
+        for r in (0..5).rev() {
+            let surplus = self.g.hands[self.me][r].saturating_sub(top[r]);
+            if surplus > 0 && legal.contains(&(A_TRADE_GIVE_INC + r)) {
+                return A_TRADE_GIVE_INC + r;
+            }
+        }
+        // Counter with a simple high-value ask.
+        for r in 0..5 {
+            if legal.contains(&(A_TRADE_WANT_INC + r)) {
+                return A_TRADE_WANT_INC + r;
+            }
+        }
+        for r in 0..5 {
+            if legal.contains(&(A_TRADE_GIVE_INC + r)) {
+                return A_TRADE_GIVE_INC + r;
+            }
+        }
+        if legal.contains(&A_TRADE_SUBMIT) {
+            return A_TRADE_SUBMIT;
+        }
+        let _ = rng;
+        A_TRADE_CANCEL
+    }
+
+    fn domestic_respond(&self) -> usize {
+        let g = self.g;
+        let legal = g.legal_actions();
+        let d = g.domestic.as_ref().expect("respond");
+        let recv = self.bag_value(&d.offer_give);
+        let pay = self.bag_value(&d.offer_want);
+        let cands = self.candidates();
+        let top = cands.first().map(|c| c.cost).unwrap_or([0; 5]);
+        let miss = self.missing(&top);
+        let helps_build = (0..5).any(|r| d.offer_give[r] > 0 && miss[r] > 0);
+        let ratio_ok = recv + if helps_build { 0.35 } else { 0.0 } >= pay * 0.95;
+        if ratio_ok && legal.contains(&A_TRADE_ACCEPT) {
+            return A_TRADE_ACCEPT;
+        }
+        // Counter when we hold something they want and need something else.
+        if legal.contains(&A_DOMESTIC) && miss.iter().sum::<u8>() > 0 {
+            let they_want_ok = (0..5).any(|r| d.offer_want[r] > 0 && g.hands[self.me][r] > top[r]);
+            if they_want_ok || recv + 0.2 < pay {
+                return A_DOMESTIC;
+            }
+        }
+        A_TRADE_REJECT
+    }
+
+    fn domestic_confirm(&self) -> usize {
+        let g = self.g;
+        let legal = g.legal_actions();
+        let d = g.domestic.as_ref().expect("confirm");
+        let mut best = (f32::NEG_INFINITY, A_TRADE_CANCEL);
+        for &a in &legal {
+            if !(A_TRADE_CONFIRM..A_TRADE_GIVE_INC).contains(&a) {
+                continue;
+            }
+            let rel = a - A_TRADE_CONFIRM + 1;
+            let partner = (d.proposer as usize + rel) % 4;
+            let (gain, loss) = match &d.replies[partner] {
+                TradeReply::Accept => (d.offer_want, d.offer_give),
+                TradeReply::Counter { give, want } => (*give, *want),
+                _ => continue,
+            };
+            let score = self.bag_value(&gain) - self.bag_value(&loss);
+            if score > best.0 {
+                best = (score, a);
+            }
+        }
+        if best.0 >= -0.05 {
+            best.1
+        } else {
+            A_TRADE_CANCEL
+        }
     }
 
     /// A trade that lowers the hand size, toward the top candidate when possible.
@@ -568,6 +710,9 @@ pub fn decide(g: &Game, p: &Params, rng: &mut Rng) -> usize {
         Phase::Steal => ctx.steal_action(),
         Phase::RoadBuilding => ctx.best_road_action(),
         Phase::YearOfPlenty | Phase::Monopoly => ctx.choose_resource(),
+        Phase::TradeCompose => ctx.domestic_compose(rng),
+        Phase::TradeRespond => ctx.domestic_respond(),
+        Phase::TradeConfirm => ctx.domestic_confirm(),
         Phase::GameOver => panic!("no action after game over"),
     }
 }
@@ -629,7 +774,43 @@ pub fn decide_easy(g: &Game, rng: &mut Rng) -> usize {
                     return pick(rng, &trades);
                 }
             }
+            if has(A_DOMESTIC) && g.hand_total(me) > 0 && rng.unit() < 0.12 {
+                return A_DOMESTIC;
+            }
             A_END_TURN
+        }
+        Phase::TradeCompose => {
+            if legal.contains(&A_TRADE_SUBMIT) && rng.unit() < 0.55 {
+                return A_TRADE_SUBMIT;
+            }
+            let incs: Vec<usize> = legal
+                .iter()
+                .copied()
+                .filter(|&a| (A_TRADE_GIVE_INC..A_TRADE_GIVE_DEC).contains(&a) || (A_TRADE_WANT_INC..A_TRADE_WANT_DEC).contains(&a))
+                .collect();
+            if !incs.is_empty() {
+                return pick(rng, &incs);
+            }
+            if legal.contains(&A_TRADE_SUBMIT) {
+                return A_TRADE_SUBMIT;
+            }
+            A_TRADE_CANCEL
+        }
+        Phase::TradeRespond => {
+            if legal.contains(&A_TRADE_ACCEPT) && rng.unit() < 0.45 {
+                return A_TRADE_ACCEPT;
+            }
+            if legal.contains(&A_DOMESTIC) && rng.unit() < 0.2 {
+                return A_DOMESTIC;
+            }
+            A_TRADE_REJECT
+        }
+        Phase::TradeConfirm => {
+            let confs: Vec<usize> = legal.iter().copied().filter(|&a| (A_TRADE_CONFIRM..A_TRADE_GIVE_INC).contains(&a)).collect();
+            if !confs.is_empty() && rng.unit() < 0.7 {
+                return pick(rng, &confs);
+            }
+            A_TRADE_CANCEL
         }
         Phase::MoveRobber => {
             let opp: Vec<usize> = legal

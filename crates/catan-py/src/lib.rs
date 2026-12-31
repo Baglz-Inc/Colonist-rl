@@ -4,7 +4,7 @@ use catan_bots::Bot;
 use catan_core::action::*;
 use catan_core::obs::{self, EDGE_LEN, GLOBAL_F, PRIV_F, TILE_LEN, VERTEX_LEN};
 use catan_core::topology::{topology, NUM_EDGES, NUM_TILES, NUM_VERTICES};
-use catan_core::{Board, Config, Game, Rng, NUM_ACTIONS};
+use catan_core::{Board, Config, Game, Rng, NUM_ACTIONS, NUM_TOTAL_ACTIONS};
 use numpy::{IntoPyArray, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -107,6 +107,7 @@ fn constants(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
     let d = PyDict::new_bound(py);
     for (k, v) in [
         ("NUM_ACTIONS", NUM_ACTIONS),
+        ("NUM_TOTAL_ACTIONS", NUM_TOTAL_ACTIONS),
         ("A_SETTLE", A_SETTLE),
         ("A_CITY", A_CITY),
         ("A_ROAD", A_ROAD),
@@ -122,6 +123,18 @@ fn constants(py: Python<'_>) -> PyResult<Bound<'_, PyDict>> {
         ("A_CHOOSE", A_CHOOSE),
         ("A_ROLL", A_ROLL),
         ("A_END_TURN", A_END_TURN),
+        ("A_DOMESTIC", A_DOMESTIC),
+        ("A_TRADE_CANCEL", A_TRADE_CANCEL),
+        ("A_TRADE_SUBMIT", A_TRADE_SUBMIT),
+        ("A_TRADE_ACCEPT", A_TRADE_ACCEPT),
+        ("A_TRADE_REJECT", A_TRADE_REJECT),
+        ("A_TRADE_CONFIRM", A_TRADE_CONFIRM),
+        ("A_TRADE_GIVE_INC", A_TRADE_GIVE_INC),
+        ("A_TRADE_GIVE_DEC", A_TRADE_GIVE_DEC),
+        ("A_TRADE_WANT_INC", A_TRADE_WANT_INC),
+        ("A_TRADE_WANT_DEC", A_TRADE_WANT_DEC),
+        ("MAX_TRADE_SIDE", MAX_TRADE_SIDE as usize),
+        ("MAX_DOMESTIC_OFFERS", MAX_DOMESTIC_OFFERS as usize),
         ("TILE_F", obs::TILE_F),
         ("VERTEX_F", obs::VERTEX_F),
         ("EDGE_F", obs::EDGE_F),
@@ -261,7 +274,8 @@ impl VecEnv {
     #[pyo3(signature = (num_envs, seed, bots, tuned_dir=None, friendly_robber=false, duplicate=false, max_turns=400))]
     fn new(num_envs: usize, seed: u64, bots: Vec<String>, tuned_dir: Option<String>, friendly_robber: bool, duplicate: bool, max_turns: u32) -> PyResult<Self> {
         let bots = bots.iter().map(|b| parse_bot(b, tuned_dir.as_deref())).collect::<PyResult<Vec<_>>>()?;
-        let config = Config { friendly_robber, max_turns, ..Config::default() };
+        // Training keeps the 239-action policy mask; bots in the env do not open domestic trades.
+        let config = Config { friendly_robber, max_turns, player_trade: false, ..Config::default() };
         let mut root = Rng::new(seed);
         let slots = (0..num_envs)
             .map(|_| {
@@ -373,7 +387,7 @@ fn generate_bot_games<'py>(
             .map(|gi| {
                 let mut rng = Rng::new(seed.wrapping_mul(0x5851_F42D).wrapping_add(gi as u64));
                 let seating = rows[rng.below(rows.len())];
-                let mut g = Game::new(rng.next_u64(), Config::default());
+                let mut g = Game::new(rng.next_u64(), Config { player_trade: false, ..Config::default() });
                 let mut bot_rngs: [Rng; 4] = std::array::from_fn(|_| rng.fork());
                 let mut out = Vec::new();
                 g.advance_forced();
@@ -383,7 +397,8 @@ fn generate_bot_games<'py>(
                     let a = bots[seating[s]].act(&g, &mut bot_rngs[s]);
                     let mut mask = vec![false; NUM_ACTIONS];
                     g.legal_mask(&mut mask);
-                    if mask.iter().filter(|&&m| m).count() > 1 {
+                    // Imitation samples stay inside the 239-action policy head.
+                    if a < NUM_ACTIONS && mask.iter().filter(|&&m| m).count() > 1 {
                         let mut o = vec![0f32; OBS_LEN];
                         encode_into(&g, s, &mut o);
                         out.push(Sample { obs: o, mask, action: a as i64, seat: s as i64, bot: seating[s] as i64, game: gi as i64, winner_rel: -1 });
@@ -529,6 +544,11 @@ impl PyGame {
         self.g.config.max_turn_actions = n;
     }
 
+    /// Enable or disable domestic player-to-player trade actions.
+    fn set_player_trade(&mut self, on: bool) {
+        self.g.config.player_trade = on;
+    }
+
     fn is_legal(&self, action: usize) -> bool {
         self.g.is_legal(action)
     }
@@ -566,28 +586,31 @@ impl PyGame {
             "tile_num": g.board.tile_num,
             "ports": g.board.ports,
             "dev_deck_left": g.dev_deck.len(),
+            "domestic_offers": g.domestic_offers,
+            "domestic": g.domestic.as_ref().map(|d| serde_json::json!({
+                "proposer": d.proposer,
+                "composer": d.composer,
+                "give": d.give,
+                "want": d.want,
+                "offer_give": d.offer_give,
+                "offer_want": d.offer_want,
+                "is_counter": d.is_counter,
+                "replies": d.replies.iter().map(|r| match r {
+                    catan_core::TradeReply::None => serde_json::json!({"kind": "none"}),
+                    catan_core::TradeReply::Pending => serde_json::json!({"kind": "pending"}),
+                    catan_core::TradeReply::Accept => serde_json::json!({"kind": "accept"}),
+                    catan_core::TradeReply::Reject => serde_json::json!({"kind": "reject"}),
+                    catan_core::TradeReply::Counter { give, want } => serde_json::json!({"kind": "counter", "give": give, "want": want}),
+                }).collect::<Vec<_>>(),
+            })),
         })
         .to_string()
     }
 
-    /// Hand change that the rules engine does not model (a player-to-player trade in a replay).
+    /// Hand change for replaying a recorded player-to-player trade (43k dataset). Same card
+    /// move as a confirmed domestic trade; not a legal in-game action by itself.
     fn external_trade(&mut self, a: usize, b: usize, give: [u8; 5], get: [u8; 5]) -> PyResult<()> {
-        for r in 0..5 {
-            if self.g.hands[a][r] < give[r] || self.g.hands[b][r] < get[r] {
-                return Err(PyValueError::new_err("trade exceeds hand"));
-            }
-        }
-        for r in 0..5 {
-            self.g.hands[a][r] = self.g.hands[a][r] - give[r] + get[r];
-            self.g.hands[b][r] = self.g.hands[b][r] - get[r] + give[r];
-        }
-        self.g.tracker.spend(a, &give);
-        self.g.tracker.spend(b, &get);
-        for r in 0..5 {
-            self.g.tracker.gain(a, r, get[r]);
-            self.g.tracker.gain(b, r, give[r]);
-        }
-        Ok(())
+        self.g.exchange_player_trade(a, b, &give, &get).map_err(PyValueError::new_err)
     }
 
     fn legal_actions(&self) -> Vec<usize> {

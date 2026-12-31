@@ -131,7 +131,7 @@ pub fn encode_global(g: &Game, me: usize, out: &mut [f32]) {
         let played: u8 = (0..4).map(|s| g.dev_played[s][c]).sum();
         w.push(played as f32 / 14.0);
     }
-    let phase_idx = PHASES.iter().position(|&p| p == g.phase).unwrap();
+    let phase_idx = PHASES.iter().position(|&p| p == g.obs_phase()).unwrap();
     w.one_hot(Some(phase_idx), PHASES.len());
     w.push(g.discard_left[me] as f32 / 10.0);
     w.push(g.free_roads as f32 / 2.0);

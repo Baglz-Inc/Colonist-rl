@@ -25,6 +25,23 @@ export interface Player {
   vp: number | null
 }
 
+export interface TradeReply {
+  kind: 'none' | 'pending' | 'accept' | 'reject' | 'counter'
+  give?: number[]
+  want?: number[]
+}
+
+export interface DomesticTrade {
+  proposer: number
+  composer: number
+  give: number[]
+  want: number[]
+  offer_give: number[]
+  offer_want: number[]
+  is_counter: boolean
+  replies: TradeReply[]
+}
+
 export interface GameState {
   bank: number[]
   buildings: number[]
@@ -45,6 +62,8 @@ export interface GameState {
   dev_deck_left: number
   discard_left: number[]
   players: Player[]
+  domestic_offers?: number
+  domestic?: DomesticTrade | null
 }
 
 export interface LogEntry {
