@@ -4,6 +4,11 @@ import { Board } from './Board'
 import type { Frame, Insights, Meta, StateMsg } from './types'
 import { DEV, RES, RES_COLORS, SEAT_COLORS, SEAT_NAMES } from './types'
 
+function bagText(bag: number[]) {
+  const parts = bag.map((n, i) => (n > 0 ? `${n} ${RES[i]}` : null)).filter(Boolean)
+  return parts.length ? parts.join(', ') : 'nothing'
+}
+
 type View = 'lobby' | 'game' | 'replays'
 
 export default function App() {
@@ -499,6 +504,46 @@ function InsightsPanel({
               </div>
               {insights.search && (
                 <div className="hudnote">{insights.search.leaves} leaves · {insights.search.ms.toFixed(0)} ms</div>
+              )}
+            </div>
+          )}
+          {insights.trade_advice && (
+            <div className="insight-block">
+              <h4>Trade advice</h4>
+              <div className="hudnote">
+                {SEAT_NAMES[insights.trade_advice.proposer]} offers {bagText(insights.trade_advice.offer_give)} for{' '}
+                {bagText(insights.trade_advice.offer_want)}.
+              </div>
+              {!insights.trade_advice.model_loaded && (
+                <div className="hudnote">{insights.trade_advice.note}</div>
+              )}
+              {insights.trade_advice.model_loaded && (
+                <>
+                  <div className="exit-grid">
+                    <span>
+                      Recommend:{' '}
+                      {insights.trade_advice.recommend === 'reject'
+                        ? 'reject (shut down)'
+                        : insights.trade_advice.recommend === 'counter'
+                          ? 'counter'
+                          : insights.trade_advice.recommend}
+                    </span>
+                    {insights.trade_advice.delta_me_accept_vs_reject != null && (
+                      <span>Δ you (accept−reject) {(insights.trade_advice.delta_me_accept_vs_reject * 100).toFixed(1)}%</span>
+                    )}
+                    {insights.trade_advice.delta_proposer_accept_vs_reject != null && (
+                      <span>Δ offerer {(insights.trade_advice.delta_proposer_accept_vs_reject * 100).toFixed(1)}%</span>
+                    )}
+                    {insights.trade_advice.win_if_accept && (
+                      <span>Your win if accept {(insights.trade_advice.win_if_accept[focus] * 100).toFixed(1)}%</span>
+                    )}
+                    {insights.trade_advice.win_if_reject && (
+                      <span>Your win if reject {(insights.trade_advice.win_if_reject[focus] * 100).toFixed(1)}%</span>
+                    )}
+                    {!insights.trade_advice.legal?.accept && <span>Accept not legal (cards)</span>}
+                  </div>
+                  <div className="hudnote">{insights.trade_advice.method}</div>
+                </>
               )}
             </div>
           )}

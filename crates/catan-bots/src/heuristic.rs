@@ -446,10 +446,14 @@ impl<'a> Ctx<'a> {
         let need_r = (0..5).filter(|&r| missing[r] > 0).max_by(|&a, &b| self.res_value(a).total_cmp(&self.res_value(b)))?;
         // Prefer domestic when bank rate is harsh and someone might hold the card.
         let bank_ok = self.trade_toward(&top.cost, &top.cost).is_some();
-        if bank_ok && rng.unit() < 0.7 {
+        if bank_ok && rng.unit() < 0.85 {
             return None;
         }
         if h[surplus_r] == 0 {
+            return None;
+        }
+        // Keep open rate modest so training games stay short.
+        if rng.unit() < 0.55 {
             return None;
         }
         let _ = (surplus_r, need_r);
@@ -461,13 +465,17 @@ impl<'a> Ctx<'a> {
         let legal = g.legal_actions();
         let d = g.domestic.as_ref().expect("compose");
         if legal.contains(&A_TRADE_SUBMIT) && d.offer_ok() {
-            // Submit once the draft is a sensible 1–2 card swap toward a build, else keep editing.
+            // Submit a sensible swap, or any legal offer once edits run short.
             let cands = self.candidates();
             let top = cands.first().map(|c| c.cost).unwrap_or([0; 5]);
             let miss = self.missing(&top);
             let helps = (0..5).any(|r| d.want[r] > 0 && miss[r] > 0);
             let gives_surplus = (0..5).any(|r| d.give[r] > 0 && self.g.hands[self.me][r] > top[r]);
-            if (helps && gives_surplus) || (d.is_counter && self.bag_value(&d.want) + 0.05 >= self.bag_value(&d.give)) {
+            let edits_tight = g.compose_edits + 2 >= g.config.max_compose_edits;
+            if (helps && gives_surplus)
+                || (d.is_counter && self.bag_value(&d.want) + 0.05 >= self.bag_value(&d.give))
+                || edits_tight
+            {
                 return A_TRADE_SUBMIT;
             }
         }
@@ -518,10 +526,10 @@ impl<'a> Ctx<'a> {
         if ratio_ok && legal.contains(&A_TRADE_ACCEPT) {
             return A_TRADE_ACCEPT;
         }
-        // Counter when we hold something they want and need something else.
-        if legal.contains(&A_DOMESTIC) && miss.iter().sum::<u8>() > 0 {
+        // Occasional counter when the offer is bad and we still need cards for a build.
+        if legal.contains(&A_DOMESTIC) && miss.iter().sum::<u8>() > 0 && recv + 0.2 < pay {
             let they_want_ok = (0..5).any(|r| d.offer_want[r] > 0 && g.hands[self.me][r] > top[r]);
-            if they_want_ok || recv + 0.2 < pay {
+            if they_want_ok {
                 return A_DOMESTIC;
             }
         }
@@ -802,13 +810,14 @@ pub fn decide_easy(g: &Game, rng: &mut Rng) -> usize {
                     return pick(rng, &trades);
                 }
             }
-            if has(A_DOMESTIC) && g.hand_total(me) > 0 && rng.unit() < 0.12 {
+            if has(A_DOMESTIC) && g.hand_total(me) > 0 && rng.unit() < 0.04 {
                 return A_DOMESTIC;
             }
             A_END_TURN
         }
         Phase::TradeCompose => {
-            if legal.contains(&A_TRADE_SUBMIT) && rng.unit() < 0.55 {
+            // Prefer a short offer: one give and one want, then submit.
+            if legal.contains(&A_TRADE_SUBMIT) {
                 return A_TRADE_SUBMIT;
             }
             let incs: Vec<usize> = legal
@@ -819,16 +828,14 @@ pub fn decide_easy(g: &Game, rng: &mut Rng) -> usize {
             if !incs.is_empty() {
                 return pick(rng, &incs);
             }
-            if legal.contains(&A_TRADE_SUBMIT) {
-                return A_TRADE_SUBMIT;
-            }
             A_TRADE_CANCEL
         }
         Phase::TradeRespond => {
             if legal.contains(&A_TRADE_ACCEPT) && rng.unit() < 0.45 {
                 return A_TRADE_ACCEPT;
             }
-            if legal.contains(&A_DOMESTIC) && rng.unit() < 0.2 {
+            // Counters are rare for Easy so games do not stall in compose wars.
+            if legal.contains(&A_DOMESTIC) && rng.unit() < 0.05 {
                 return A_DOMESTIC;
             }
             A_TRADE_REJECT

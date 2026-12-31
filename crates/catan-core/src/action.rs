@@ -1,9 +1,9 @@
 //! Flat action space. A choice with many parts is a sequence of single-step actions.
 //!
-//! Indices `0 .. NUM_ACTIONS` are the policy / network action space (239). Domestic
-//! player-to-player trade actions start at `A_DOMESTIC` and are not part of the trained
-//! policy head. Heuristic bots and the UI use them; Hard / Grandmaster fall back to the
-//! heuristic layer when only trade actions are legal.
+//! Indices `0 .. NUM_ACTIONS` (239) are the original non-domestic actions. Domestic
+//! player-to-player trade actions run from `A_DOMESTIC` to `NUM_TOTAL_ACTIONS` (267).
+//! The trained policy mask and logits now cover the full `NUM_TOTAL_ACTIONS` range.
+//! Older checkpoints warm-start by copying the first 239 logits and padding trade rows.
 
 use crate::board::RES_NAMES;
 use crate::topology::{NUM_EDGES, NUM_TILES, NUM_VERTICES};
@@ -49,6 +49,8 @@ pub const NUM_TOTAL_ACTIONS: usize = A_TRADE_WANT_DEC + 5;
 pub const MAX_TRADE_SIDE: u8 = 4;
 /// Max domestic offers the current player may open in one turn.
 pub const MAX_DOMESTIC_OFFERS: u8 = 3;
+/// Max counter-offers allowed inside one domestic trade.
+pub const MAX_TRADE_COUNTERS: u8 = 1;
 
 pub fn trade_index(give: usize, get: usize) -> usize {
     debug_assert!(give != get);

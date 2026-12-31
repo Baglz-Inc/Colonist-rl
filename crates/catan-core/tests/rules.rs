@@ -253,6 +253,17 @@ fn seven_forces_discard_of_half() {
 }
 
 #[test]
+fn global_obs_includes_trade_features() {
+    let mut g = Game::new(7, Config { player_trade: true, ..Config::default() });
+    g.advance_forced();
+    let mut glob = vec![0f32; obs::GLOBAL_F];
+    obs::encode_global(&g, 0, &mut glob);
+    assert_eq!(glob.len(), obs::GLOBAL_BASE_F + obs::TRADE_F);
+    // No open trade → trade block is zeros after the 4 phase flags.
+    assert!(glob[obs::GLOBAL_BASE_F] == 0.0);
+}
+
+#[test]
 fn determinize_keeps_public_state() {
     let mut rng = Rng::new(3);
     let mut g = Game::new(5, Config::default());

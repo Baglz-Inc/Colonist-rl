@@ -2,6 +2,9 @@
 
 The graph never changes, so message passing is a product with small dense adjacency matrices.
 This is fast on MPS and exports to ONNX as plain MatMul ops.
+
+The policy covers `POLICY_ACTIONS` (= `NUM_TOTAL_ACTIONS`, 267), including domestic trades.
+Checkpoints trained on the old 239-action / 114-global layout warm-start via `load()`.
 """
 
 from __future__ import annotations
@@ -16,8 +19,11 @@ from colonist_rl import catan_engine as ce
 C = ce.constants()
 TOPO = ce.topology_arrays()
 NUM_ACTIONS = C["NUM_ACTIONS"]
+POLICY_ACTIONS = C.get("POLICY_ACTIONS", C["NUM_TOTAL_ACTIONS"])
 N_T, N_V, N_E = C["NUM_TILES"], C["NUM_VERTICES"], C["NUM_EDGES"]
-N_OTHER = NUM_ACTIONS - C["A_STEAL"]
+N_OTHER = POLICY_ACTIONS - C["A_STEAL"]
+LEGACY_GLOBAL_F = C.get("GLOBAL_BASE_F", 114)
+LEGACY_OTHER = NUM_ACTIONS - C["A_STEAL"]
 
 
 def _adjacency(rows, n_cols: int, normalize: bool = True) -> torch.Tensor:
@@ -78,12 +84,12 @@ class TopoBuffers(nn.Module):
 
 
 class CatanNet(nn.Module):
-    """Policy over 239 actions, public 4-seat win-probability head, and a privileged critic."""
+    """Policy over all legal actions (including domestic trades), public win head, privileged critic."""
 
     def __init__(self, hidden: int = 96, layers: int = 4, expand: int = 1):
         super().__init__()
         h = hidden
-        self.config = {"hidden": hidden, "layers": layers, "expand": expand}
+        self.config = {"hidden": hidden, "layers": layers, "expand": expand, "policy_actions": POLICY_ACTIONS, "global_f": C["GLOBAL_F"]}
         self.topo = TopoBuffers()
         self.tile_in = nn.Linear(C["TILE_F"], h)
         self.vert_in = nn.Linear(C["VERTEX_F"], h)
@@ -148,8 +154,68 @@ def save(model: CatanNet, path, extra: dict | None = None):
     torch.save({"config": model.config, "state": model.state_dict(), **(extra or {})}, path)
 
 
+def _widen_linear(old: torch.Tensor, new_rows: int | None = None, new_cols: int | None = None) -> torch.Tensor:
+    """Copy `old` into a larger matrix; new cells stay at the target tensor's init (caller fills)."""
+    r = new_rows or old.shape[0]
+    c = new_cols or old.shape[1]
+    out = old.new_zeros(r, c)
+    out[: old.shape[0], : old.shape[1]] = old
+    return out
+
+
+def _warmstart_state(model: CatanNet, state: dict) -> dict:
+    """Map a legacy 239-action / 114-global checkpoint onto the trade-aware net."""
+    out = dict(state)
+    # glob_in: MLP first Linear may be smaller (114 → GLOBAL_F).
+    for key in list(out):
+        if key.startswith("glob_in.net.0.") and key in model.state_dict():
+            tgt = model.state_dict()[key]
+            src = out[key]
+            if src.shape != tgt.shape:
+                if src.ndim == 2 and src.shape[0] == tgt.shape[0] and src.shape[1] < tgt.shape[1]:
+                    # weight [h, in]: pad input features with zeros (trade block starts inactive)
+                    padded = tgt.clone()
+                    padded.zero_()
+                    padded[:, : src.shape[1]] = src
+                    out[key] = padded
+                elif src.ndim == 1 and src.shape == tgt.shape:
+                    out[key] = src
+                else:
+                    # bias or unexpected — keep target init
+                    out.pop(key)
+        if key.startswith("other_head.net.2.") and key in model.state_dict():
+            tgt = model.state_dict()[key]
+            src = out[key]
+            if src.shape != tgt.shape and src.ndim == 2 and src.shape[1] == tgt.shape[1] and src.shape[0] < tgt.shape[0]:
+                # weight [out, in]: pad new trade action rows with small noise
+                padded = tgt.clone()
+                nn.init.zeros_(padded)
+                padded[: src.shape[0]] = src
+                # tiny noise on new rows so softmax is not exactly uniform-zero
+                padded[src.shape[0] :] = 1e-3 * torch.randn_like(padded[src.shape[0] :])
+                out[key] = padded
+            elif src.shape != tgt.shape and src.ndim == 1 and src.shape[0] < tgt.shape[0]:
+                padded = tgt.clone()
+                padded.zero_()
+                padded[: src.shape[0]] = src
+                out[key] = padded
+            elif src.shape != tgt.shape:
+                out.pop(key)
+    # Drop unexpected keys from older/newer layouts.
+    model_keys = set(model.state_dict())
+    return {k: v for k, v in out.items() if k in model_keys and model.state_dict()[k].shape == v.shape}
+
+
 def load(path, device="cpu") -> CatanNet:
     ck = torch.load(path, map_location=device, weights_only=False)
-    m = CatanNet(**ck["config"])
-    m.load_state_dict(ck["state"])
+    cfg = {k: v for k, v in ck.get("config", {}).items() if k in ("hidden", "layers", "expand")}
+    m = CatanNet(**cfg)
+    state = ck["state"]
+    try:
+        m.load_state_dict(state, strict=True)
+    except RuntimeError:
+        warmed = _warmstart_state(m, state)
+        missing, unexpected = m.load_state_dict(warmed, strict=False)
+        # Missing keys keep random init (new trade rows / trade glob columns already handled).
+        _ = missing, unexpected
     return m.to(device)

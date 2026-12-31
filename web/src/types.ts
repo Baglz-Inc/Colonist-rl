@@ -119,6 +119,24 @@ export interface Insights {
   resource_priority: number[]
   valued_resource: string
   plan: { kind: string; action: number; label: string; value: number; cost: number[] } | null
+  trade_advice?: {
+    phase: string
+    seat: number
+    proposer: number
+    offer_give: number[]
+    offer_want: number[]
+    model_loaded: boolean
+    estimate: boolean
+    method?: string
+    note?: string
+    win_now?: number[]
+    win_if_accept?: number[]
+    win_if_reject?: number[]
+    delta_me_accept_vs_reject?: number
+    delta_proposer_accept_vs_reject?: number
+    recommend?: string
+    legal?: { accept: boolean; reject: boolean; counter: boolean }
+  } | null
   seats: string[]
   error?: string
 }

@@ -16,7 +16,7 @@ def test_vecenv_shapes_and_progress():
     env.set_seating(np.array([[0, -1, -2, -1]]))
     o = env.reset()
     assert o["tiles"].shape == (32, 19, C["TILE_F"])
-    assert o["mask"].shape == (32, C["NUM_ACTIONS"])
+    assert o["mask"].shape == (32, C["NUM_TOTAL_ACTIONS"])
     assert (o["ctrl"] == 0).all()
     rng = np.random.default_rng(0)
     ended = 0
