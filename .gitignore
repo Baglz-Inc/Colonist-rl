@@ -1,0 +1,17 @@
+/target
+.venv/
+__pycache__/
+*.pyc
+*.so
+/data/*
+!/data/.gitkeep
+/runs/*
+!/runs/.gitkeep
+/models/*.onnx
+web/node_modules/
+web/dist/
+.DS_Store
+/models/*.pt
+.pytest_cache/
+._*
+*.tsbuildinfo

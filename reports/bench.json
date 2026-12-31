@@ -1,0 +1,12 @@
+{
+  "random_games": 20000,
+  "random_seconds": 1.72,
+  "random_games_per_s": 11602,
+  "random_decisions_per_s": 5600593,
+  "heuristic_games": 8000,
+  "heuristic_seconds": 1.42,
+  "heuristic_games_per_s": 5627,
+  "heuristic_mean_turns": 84.4,
+  "target_games_per_s": 10000,
+  "pass": true
+}

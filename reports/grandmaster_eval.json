@@ -1,0 +1,74 @@
+{
+ "Grandmaster,Hard,Hard,Hard": {
+  "spec": [
+   "Grandmaster",
+   "Hard",
+   "Hard",
+   "Hard"
+  ],
+  "games": 2000,
+  "wins": [
+   768.0,
+   401.0,
+   401.0,
+   430.0
+  ],
+  "win_rate": [
+   0.384,
+   0.2005,
+   0.2005,
+   0.215
+  ],
+  "no_winner": 0,
+  "seconds": 3442.886616230011,
+  "model": "models/hard.pt"
+ },
+ "Grandmaster,Balanced,Balanced,Balanced": {
+  "spec": [
+   "Grandmaster",
+   "Balanced",
+   "Balanced",
+   "Balanced"
+  ],
+  "games": 200,
+  "wins": [
+   120.0,
+   21.0,
+   33.0,
+   26.0
+  ],
+  "win_rate": [
+   0.6,
+   0.105,
+   0.165,
+   0.13
+  ],
+  "no_winner": 0,
+  "seconds": 380.67986702919006,
+  "model": "models/hard.pt"
+ },
+ "Hard,Balanced,Balanced,Balanced": {
+  "spec": [
+   "Hard",
+   "Balanced",
+   "Balanced",
+   "Balanced"
+  ],
+  "games": 200,
+  "wins": [
+   83.0,
+   39.0,
+   41.0,
+   37.0
+  ],
+  "win_rate": [
+   0.415,
+   0.195,
+   0.205,
+   0.185
+  ],
+  "no_winner": 0,
+  "seconds": 2.5888326168060303,
+  "model": "models/hard.pt"
+ }
+}

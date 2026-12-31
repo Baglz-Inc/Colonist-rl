@@ -1,0 +1,34 @@
+{
+  "name": "RoadBuilder",
+  "res_weight": [
+    1.5,
+    1.5,
+    0.8,
+    0.9,
+    0.3
+  ],
+  "pip_weight": 0.48000002,
+  "diversity": 2.8125,
+  "scarcity": 1.5,
+  "number_spread": 0.5,
+  "port_generic": 1.0,
+  "port_specific": 0.9375,
+  "city_pri": 0.6,
+  "settle_pri": 1.4,
+  "road_pri": 0.48000002,
+  "dev_pri": 0.375,
+  "longest_road_drive": 0.6,
+  "army_drive": 0.3,
+  "bank_trading": true,
+  "tactics": {
+    "robber_leader": true,
+    "robber_phase_resource": false,
+    "monopoly_timing": false,
+    "dev_budget": false,
+    "no_double_play": false,
+    "late_longest_road": false,
+    "early_knights": false,
+    "avoid_discard": true,
+    "save_closing_cards": false
+  }
+}

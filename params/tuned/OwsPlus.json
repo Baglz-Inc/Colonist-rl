@@ -1,0 +1,34 @@
+{
+  "name": "OwsPlus",
+  "res_weight": [
+    0.7,
+    0.7,
+    1.1,
+    1.4,
+    1.4
+  ],
+  "pip_weight": 1.0,
+  "diversity": 1.5,
+  "scarcity": 1.5,
+  "number_spread": 0.5,
+  "port_generic": 1.5,
+  "port_specific": 0.9375,
+  "city_pri": 0.624,
+  "settle_pri": 1.3499999,
+  "road_pri": 0.6,
+  "dev_pri": 0.8,
+  "longest_road_drive": 0.1,
+  "army_drive": 0.6,
+  "bank_trading": true,
+  "tactics": {
+    "robber_leader": true,
+    "robber_phase_resource": false,
+    "monopoly_timing": false,
+    "dev_budget": false,
+    "no_double_play": false,
+    "late_longest_road": false,
+    "early_knights": false,
+    "avoid_discard": true,
+    "save_closing_cards": false
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "anchors": [
+    "Easy",
+    "Balanced",
+    "OwsPlus",
+    "DevCardRush",
+    "CityEngine",
+    "RoadBuilder",
+    "PortMaster",
+    "BoardAdaptive"
+  ],
+  "medium": "Balanced",
+  "tuned_dir": "params/tuned"
+}

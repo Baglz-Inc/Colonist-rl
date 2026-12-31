@@ -1,0 +1,34 @@
+{
+  "name": "DevCardRush",
+  "res_weight": [
+    0.2,
+    0.2,
+    1.3,
+    1.3,
+    1.3
+  ],
+  "pip_weight": 0.6,
+  "diversity": 1.0,
+  "scarcity": 1.5,
+  "number_spread": 0.5,
+  "port_generic": 1.875,
+  "port_specific": 0.5,
+  "city_pri": 1.2,
+  "settle_pri": 0.3,
+  "road_pri": 0.2,
+  "dev_pri": 1.08,
+  "longest_road_drive": 0.3,
+  "army_drive": 1.0,
+  "bank_trading": true,
+  "tactics": {
+    "robber_leader": true,
+    "robber_phase_resource": false,
+    "monopoly_timing": false,
+    "dev_budget": false,
+    "no_double_play": false,
+    "late_longest_road": false,
+    "early_knights": false,
+    "avoid_discard": true,
+    "save_closing_cards": false
+  }
+}

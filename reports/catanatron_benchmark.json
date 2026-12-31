@@ -1,0 +1,44 @@
+{
+  "model": "models/hard.pt",
+  "results": {
+    "WeightedRandom": {
+      "games": 400,
+      "win_rate": 1.0,
+      "ci95": [
+        0.9904873594003194,
+        1.0
+      ],
+      "no_winner": 0,
+      "mean_turns": 75.7,
+      "games_with_desync": 0,
+      "desync_example": null,
+      "seconds": 4.73099422454834
+    },
+    "ValueFunction": {
+      "games": 400,
+      "win_rate": 0.6575,
+      "ci95": [
+        0.6096937475435954,
+        0.7023097706675051
+      ],
+      "no_winner": 0,
+      "mean_turns": 81.1875,
+      "games_with_desync": 2,
+      "desync_example": "no playable action maps to a legal engine action",
+      "seconds": 14.869465112686157
+    },
+    "AlphaBeta": {
+      "games": 200,
+      "win_rate": 0.625,
+      "ci95": [
+        0.5561417515728713,
+        0.6891467469475485
+      ],
+      "no_winner": 0,
+      "mean_turns": 78.95,
+      "games_with_desync": 2,
+      "desync_example": "decision for a seat the engine does not expect",
+      "seconds": 187.9663109779358
+    }
+  }
+}
