@@ -189,35 +189,59 @@ See `reports/trade_aware_val.md` for measured smoke times on this agent VM.
 
 Place the current trade-aware Hard weights at `models/hard.pt` when you want a warm start (recommended; file is not in the repo). Prefer **MPS** (else CPU).
 
+#### Optional: human games from the public Colonist 43k set
+
+The Hugging Face set `OrgadYron/catan_43k_games_dataset` has 43,947 game JSON files in a `.tar.gz`. You must get the archive yourself. Do not commit raw games. Older public mirrors may be dead; use a source you can access.
+
 ```bash
-# Stage A — imitation with domestic trades + value-head trade labels
+python -m colonist_rl.data.colonist43k convert \
+  --archive ~/Downloads/games.tar.gz \
+  --out data/colonist_43k/ \
+  --sample-rate 1.0 \
+  --resume
+# Expected runtime on an M-series laptop for ~44k games: about 30-90 minutes
+# (CPU-bound Python replay; raise --workers until CPU saturates).
+```
+
+On the 220-game sample used in development: 204/220 kept as base 4-player human games. Replay through this engine succeeded on **204/204 (100%)** of kept games after schema fixes. Mean turns ~74. Mean domestic offers ~35 per kept game; mean completed trades ~6.7. See `reports/dataset_43k_sample_report.md`.
+
+#### Imitation then PPO (human mix)
+
+```bash
+# Stage A — imitation: bot games + human 43k mix (or --human-only)
 # Warm-starts from models/hard.pt when that file exists.
 python -m colonist_rl.train.imitation \
   --chunks 40 --games-per-chunk 1000 --batch 1024 \
-  --out runs/imitation_trade --seed 0 --no-43k
+  --data43k data/colonist_43k/samples.npz --mix43k 0.5 \
+  --out runs/imitation_human --seed 0
+# Human-only alternative:
+# python -m colonist_rl.train.imitation --human-only --chunks 40 \
+#   --data43k data/colonist_43k/samples.npz --out runs/imitation_human --seed 0
 # Expected runtime on M-series: tens of minutes (similar class to prior ~40k-game imitation),
 # plus trade-label rollouts on TradeRespond samples.
 
 # Stage B + C — PPO league (KL floor 0.02) then value refit
 python -m colonist_rl.train.ppo \
-  --init runs/imitation_trade/model.pt --out runs/ppo_trade \
+  --init runs/imitation_human/model.pt --out runs/ppo_human \
   --updates 60 --envs 1024 --steps 128 --kl-anchor 0.1 --kl-floor 0.02 \
   --refit-value
-# Expected runtime: similar to the prior ~70 min laptop PPO (≈6M learner decisions class),
+# Expected runtime: similar to the prior ~70 min laptop PPO (~6M learner decisions class),
 # plus compose-phase cost. Prefer MPS on Apple Silicon.
 
 # Export for the web client
-python -m colonist_rl.export_onnx --model runs/ppo_trade/final.pt --out models/hard.onnx
-cp runs/ppo_trade/final.pt models/hard.pt
+python -m colonist_rl.export_onnx --model runs/ppo_human/final.pt --out models/hard.onnx
+cp runs/ppo_human/final.pt models/hard.pt
 cd web && npm run onnx-parity
 ```
+
+Bot-only trade-aware path (no human files): use `--no-43k` and dirs such as `runs/imitation_trade` / `runs/ppo_trade`.
 
 ### How to evaluate the new model versus current Hard
 
 ```bash
 # Same board seeds for model and baseline; model-seat trade counts; optional head-to-head
 python scripts/eval_trade_model.py \
-  --model runs/ppo_trade/final.pt \
+  --model runs/ppo_human/final.pt \
   --baseline models/hard.pt \
   --boards 512 \
   --head-to-head \
@@ -229,7 +253,7 @@ from colonist_rl.eval.arena import NetPolicy, vs_bots
 from colonist_rl.models import gnn
 import torch
 dev = 'mps' if torch.backends.mps.is_available() else 'cpu'
-net = gnn.load('runs/ppo_trade/final.pt', dev)
+net = gnn.load('runs/ppo_human/final.pt', dev)
 print(vs_bots(NetPolicy(net, dev, greedy=True), ['Balanced'], 2000).fmt(0))
 "
 
@@ -279,8 +303,8 @@ The server loads the first model it finds: `models/hard.pt`, `runs/ppo/final.pt`
 - Agent insights for Longest Road / Largest Army / exit mix use heuristic Monte Carlo rollouts. They do not use the trained net for the playout policy. Auxiliary heads (LR / LA / resource value) would need retraining to replace those estimates.
 - Without `models/hard.pt` (or another candidate path), Hard and Grandmaster use Medium. Win-chance bars stay flat at 25% when no model is loaded.
 - Trade-aware full training needs a long Mac (Apple Silicon) run; VM smoke runs only prove the pipeline.
-- The optional 43k Colonist dataset is not in the repo; see `python/colonist_rl/data/` for the validator. Synthetic 43k player trades still use `external_trade` and do not add domestic action samples.
-- **Do not scrape or train on Colonist.io data** (including any 43k export) without written permission from Colonist; their terms forbid that use. Leave the 43k loader unused unless you have rights to the files. Prefer bot-generated games and the STAC corpus (CC BY-NC-SA 4.0) for trade research.
+- The optional 43k Colonist dataset is not in the repo. Convert with `python -m colonist_rl.data.colonist43k`. Event codes come from the public sample, not the incomplete dataset README. Domestic completions use `external_trade`; offer/accept/reject samples use engine clones when the offer fits engine caps.
+- **Do not scrape Colonist.io.** Only use a 43k export when you have rights to those files. Prefer bot-generated games and the STAC corpus (CC BY-NC-SA 4.0) when you do not.
 
 ## Licence
 

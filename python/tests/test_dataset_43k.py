@@ -4,11 +4,38 @@ import json
 import pytest
 
 from colonist_rl.data import dataset_43k as D
-from colonist_rl.data.colonist_format import DEFAULT_CONVENTION, Convention, ReplayError, all_conventions
+from colonist_rl.data.colonist_format import (
+    DEFAULT_CONVENTION,
+    SCHEMA,
+    Convention,
+    ReplayError,
+    all_conventions,
+    filter_reason,
+)
 
 
 def roundtrip(doc):
     return json.loads(json.dumps(doc))
+
+
+def test_schema_matches_sample_enums():
+    # Empirically fixed from the public 43k sample (not the incomplete README).
+    assert SCHEMA["resource"][1] == 0  # wood
+    assert SCHEMA["resource"][5] == 4  # ore
+    assert SCHEMA["tile_type"][0] == 5  # desert
+    assert SCHEMA["log_dice"] == 10
+    assert SCHEMA["log_bank_trade"] == 116
+    assert SCHEMA["log_player_trade"] == 115
+    assert SCHEMA["log_dev_bought"] == 1
+    assert SCHEMA["dev_card"][11] == 0  # knight
+    assert SCHEMA["dev_card"][13] == 4  # monopoly
+
+
+def test_filter_keeps_base_four_player_synthetic():
+    doc = roundtrip(D.synthetic_game(0))
+    assert filter_reason(doc) is None
+    doc["data"]["playOrder"] = [1, 2]
+    assert filter_reason(doc) == "not_4p"
 
 
 def test_synthetic_games_replay():
@@ -16,8 +43,9 @@ def test_synthetic_games_replay():
         rp, res = D.replay_doc(roundtrip(D.synthetic_game(seed)), DEFAULT_CONVENTION, sample_rate=0.5, seed=seed)
         assert res["events"] > 50
         assert rp.samples, "acting-seat samples expected"
-        obs, action, seat = rp.samples[0]
+        obs, action, seat, respond_json = rp.samples[0]
         assert obs["mask"][0][action]
+        assert isinstance(respond_json, str)
 
 
 def test_calibration_finds_convention():
@@ -39,13 +67,18 @@ def test_wrong_winner_rejected():
     players[loser]["winningPlayer"] = True
     with pytest.raises(ReplayError) as e:
         D.replay_doc(doc, DEFAULT_CONVENTION)
-    assert e.value.kind in ("winner_mismatch", "vp_mismatch")
+    assert e.value.kind in ("winner_mismatch", "vp_mismatch", "not_finished")
 
 
 def test_missing_dice_rejected():
     doc = roundtrip(D.synthetic_game(4))
     ev = doc["data"]["eventHistory"]["events"]
-    idx = [i for i, e in enumerate(ev) if "diceState" in e["stateChange"]]
+    idx = [
+        i
+        for i, e in enumerate(ev)
+        for t in (e["stateChange"].get("gameLogState") or {}).values()
+        if (t.get("text") or {}).get("type") == SCHEMA["log_dice"]
+    ]
     bad = copy.deepcopy(doc)
     del bad["data"]["eventHistory"]["events"][idx[5]]
     with pytest.raises(ReplayError):

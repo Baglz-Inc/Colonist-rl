@@ -1,11 +1,16 @@
-"""Stage A: imitation warm start from archetype-bot games (and validated 43k samples if present).
+"""Stage A: imitation warm start from archetype-bot games and optional human 43k samples.
 
 Bot games are generated online in Rust, so no dataset is stored. Every sample is augmented with a
 random board symmetry. Moves by the eventual winner get a higher weight.
 
+Human samples come from `python -m colonist_rl.data.colonist43k convert` (default
+`data/colonist_43k/samples.npz`). Mix them with `--mix43k` / `--human-only`, or skip with
+`--no-43k`.
+
 With `--trade-value-labels` (default on), TradeRespond accept/reject targets are soft-relabeled
 from value-head rollouts on cloned states so the policy learns which trades help win rate, not
-only heuristic reject bias. Use `--no-trade-value-labels` to copy teachers only.
+only heuristic reject bias. Use `--no-trade-value-labels` to copy teachers only. When human
+samples store `respond_json`, the same relabel runs on that subset once at load time.
 """
 
 from __future__ import annotations
@@ -34,11 +39,43 @@ def device() -> torch.device:
     return torch.device("mps" if torch.backends.mps.is_available() else "cpu")
 
 
-def load_43k(path: str | None) -> dict | None:
-    if not path or not Path(path).exists():
+def _resolve_43k_path(path: str | None) -> Path | None:
+    if not path:
         return None
-    z = np.load(path)
-    return {k: z[k] for k in z.files}
+    p = Path(path)
+    if p.is_dir():
+        cand = p / "samples.npz"
+        return cand if cand.exists() else None
+    return p if p.exists() else None
+
+
+def load_43k(path: str | None) -> dict | None:
+    resolved = _resolve_43k_path(path)
+    if resolved is None:
+        return None
+    z = np.load(resolved, allow_pickle=True)
+    data = {k: z[k] for k in z.files}
+    # Older exports may omit seat / respond_json; training only needs the core tensors.
+    for req in ("tiles", "verts", "edges", "glob", "priv", "mask", "action", "winner_rel"):
+        if req not in data:
+            raise SystemExit(f"43k file {resolved} is missing key {req}")
+    return data
+
+
+def relabel_human_trade_samples(data: dict, net, dev, delta: float) -> dict[str, int]:
+    """Apply PR #6 trade-value soft labels to human TradeRespond rows that carry respond_json."""
+    if "respond_json" not in data:
+        return {"candidates": 0, "relabeled": 0}
+    # trade_labels expects chunk-shaped fields; build a shallow view.
+    n = len(data["action"])
+    fake = {
+        "action": data["action"],
+        "mask": data["mask"],
+        "seat": data["seat"] if "seat" in data else np.zeros(n, dtype=np.int8),
+        "game": np.zeros(n, dtype=np.int32),
+        "respond_json": data["respond_json"],
+    }
+    return relabel_trade_actions_in_chunk(fake, net, dev, delta_threshold=delta)
 
 
 def batches(data: dict, batch: int, rng: np.random.Generator):
@@ -81,9 +118,18 @@ def main(argv=None):
     ap.add_argument("--hidden", type=int, default=96)
     ap.add_argument("--layers", type=int, default=4)
     ap.add_argument("--tuned-dir", default="params/tuned")
-    ap.add_argument("--data43k", default="data/43k_samples.npz")
-    ap.add_argument("--mix43k", type=float, default=0.25, help="share of each batch from 43k samples")
-    ap.add_argument("--no-43k", action="store_true")
+    ap.add_argument(
+        "--data43k",
+        default="data/colonist_43k/samples.npz",
+        help="path to samples.npz or a directory that contains it (from colonist43k convert)",
+    )
+    ap.add_argument("--mix43k", type=float, default=0.25, help="share of each batch from human 43k samples")
+    ap.add_argument("--no-43k", action="store_true", help="ignore human samples even if --data43k exists")
+    ap.add_argument(
+        "--human-only",
+        action="store_true",
+        help="train only on human 43k samples (no bot-game generation); requires a loaded dataset",
+    )
     ap.add_argument("--eval-games", type=int, default=2000)
     ap.add_argument("--out", default="runs/imitation")
     ap.add_argument("--seed", type=int, default=0)
@@ -124,37 +170,51 @@ def main(argv=None):
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=max(10, total_steps_est), pct_start=0.05)
     syms = Symmetries(dev)
     d43 = None if args.no_43k else load_43k(args.data43k)
-    print(f"device {dev}; params {sum(p.numel() for p in net.parameters()) / 1e6:.2f}M; 43k samples: {0 if d43 is None else len(d43['action'])}")
+    if args.human_only and d43 is None:
+        raise SystemExit("--human-only needs a readable --data43k samples file")
+    if d43 is not None and args.trade_value_labels:
+        hum = relabel_human_trade_samples(d43, net, dev, args.trade_label_delta)
+        print(f"human trade labels: {hum}", flush=True)
+    print(
+        f"device {dev}; params {sum(p.numel() for p in net.parameters()) / 1e6:.2f}M; "
+        f"43k samples: {0 if d43 is None else len(d43['action'])}; "
+        f"human_only={args.human_only}; mix43k={0.0 if d43 is None else args.mix43k}"
+    )
 
     step = 0
     t0 = time.time()
+    info = {"acc": 0.0, "policy": 0.0, "value": 0.0, "critic": 0.0}
     for chunk in range(args.chunks):
         rows = rng.integers(0, len(TEACHERS), (256, 4))
         chunk_seed = args.seed * 100_003 + chunk
-        data = ce.generate_bot_games(args.games_per_chunk, TEACHERS, chunk_seed, rows, args.tuned_dir)
-        if args.trade_value_labels:
-            trade_st = relabel_trade_actions_in_chunk(
-                data,
-                net,
-                dev,
-                chunk_seed,
-                rows,
-                delta_threshold=args.trade_label_delta,
-            )
-            if chunk == 0 or (chunk + 1) % 10 == 0:
-                print(f"trade labels chunk {chunk + 1}: {trade_st}", flush=True)
+        if args.human_only:
+            data = d43
+        else:
+            data = ce.generate_bot_games(args.games_per_chunk, TEACHERS, chunk_seed, rows, args.tuned_dir)
+            if args.trade_value_labels:
+                trade_st = relabel_trade_actions_in_chunk(
+                    data,
+                    net,
+                    dev,
+                    chunk_seed,
+                    rows,
+                    delta_threshold=args.trade_label_delta,
+                )
+                if chunk == 0 or (chunk + 1) % 10 == 0:
+                    print(f"trade labels chunk {chunk + 1}: {trade_st}", flush=True)
         for _ in range(args.epochs_per_chunk):
             for idx in batches(data, args.batch, rng):
                 if step >= total_steps_est:
                     break
                 b, a, w = to_dev(data, idx, dev)
-                if d43 is not None and args.mix43k > 0:
+                if (not args.human_only) and d43 is not None and args.mix43k > 0:
                     k = int(args.batch * args.mix43k)
-                    j = rng.integers(0, len(d43["action"]), k)
-                    b2, a2, w2 = to_dev(d43, j, dev)
-                    b = {key: torch.cat([b[key][: args.batch - k], b2[key]]) for key in b}
-                    a = torch.cat([a[: args.batch - k], a2])
-                    w = torch.cat([w[: args.batch - k], w2])
+                    if k > 0:
+                        j = rng.integers(0, len(d43["action"]), k)
+                        b2, a2, w2 = to_dev(d43, j, dev)
+                        b = {key: torch.cat([b[key][: args.batch - k], b2[key]]) for key in b}
+                        a = torch.cat([a[: args.batch - k], a2])
+                        w = torch.cat([w[: args.batch - k], w2])
                 b, a = syms.apply(int(rng.integers(0, syms.n)), b, a)
                 weight = 0.5 + 0.5 * (w == 0).float()
                 net.train()
@@ -174,7 +234,14 @@ def main(argv=None):
 
     gnn.save(net, out / "model.pt", {"stage": "imitation", "step": step})
     pol = NetPolicy(net, dev, greedy=True)
-    report = {"steps": step, "train_seconds": time.time() - t0, "used_43k": d43 is not None}
+    report = {
+        "steps": step,
+        "train_seconds": time.time() - t0,
+        "used_43k": d43 is not None,
+        "human_only": args.human_only,
+        "mix43k": 0.0 if d43 is None else args.mix43k,
+        "n_43k": 0 if d43 is None else int(len(d43["action"])),
+    }
     r_easy = vs_bots(pol, ["Easy"], args.eval_games, seed=7, tuned_dir=args.tuned_dir)
     report["vs_easy"] = r_easy.fmt(0)
     report["vs_easy_rate"] = r_easy.win_rate(0)
