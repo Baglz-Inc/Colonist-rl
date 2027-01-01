@@ -3,10 +3,12 @@ use catan_core::action::*;
 use catan_core::board::*;
 use catan_core::game::*;
 use catan_core::topology::{topology, NUM_EDGES, NUM_VERTICES};
-use catan_core::trade::TradeReply;
+use catan_core::trade::{DomesticTrade, TradeReply};
 use catan_core::{Game, Phase, Rng, NUM_ACTIONS};
 
 const NEG: f32 = -1e9;
+/// Domestic offers that a heuristic bot makes in one turn. The rules permit more.
+const MAX_BOT_OFFERS: u8 = 2;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
@@ -374,12 +376,20 @@ impl<'a> Ctx<'a> {
                     return c.action;
                 }
             }
-            if self.p.bank_trading {
-                for c in cands.iter().take(2) {
-                    if let Some(a) = self.trade_toward(&c.cost, &top.cost) {
-                        return a;
-                    }
+            let bank = if self.p.bank_trading {
+                cands.iter().take(2).find_map(|c| self.trade_toward(&c.cost, &top.cost))
+            } else {
+                None
+            };
+            // A 2:1 harbor trade is cheap and certain. In other cases, ask the players first.
+            let bank_is_cheap = bank.is_some_and(|a| g.trade_rate(me, trade_parts(a).0) <= 2);
+            if !bank_is_cheap {
+                if let Some(a) = self.consider_domestic_open(&cands, rng) {
+                    return a;
                 }
+            }
+            if let Some(a) = bank {
+                return a;
             }
         }
 
@@ -393,12 +403,6 @@ impl<'a> Ctx<'a> {
                 return a;
             }
         }
-        if g.config.player_trade && g.domestic_offers < MAX_DOMESTIC_OFFERS {
-            if let Some(a) = self.consider_domestic_open(&cands, rng) {
-                return a;
-            }
-        }
-        let _ = rng;
         A_END_TURN
     }
 
@@ -424,140 +428,330 @@ impl<'a> Ctx<'a> {
         })
     }
 
-    fn bag_value(&self, bag: &[u8; 5]) -> f32 {
-        (0..5).map(|r| bag[r] as f32 * self.res_value(r)).sum()
+    /// Worth of one card of `r` toward a build. The value is near 1.0. It is higher for a resource
+    /// that the strategy wants, that is rare on the board, or that this seat seldom produces.
+    fn card_worth(&self, r: usize) -> f32 {
+        let mean = (self.p.res_weight.iter().sum::<f32>() / 5.0).max(1e-3);
+        let taste = 0.5 + 0.5 * self.p.res_weight[r] / mean;
+        let replace = 1.0 + 0.25 * (1.0 - self.my_pips[r] / 6.0).max(0.0);
+        taste * replace * (1.0 + 0.25 * self.scarcity[r])
     }
 
-    /// Open a domestic trade when a bank trade cannot finish the top build and a 1:1 swap helps.
-    fn consider_domestic_open(&self, cands: &[Candidate], rng: &mut Rng) -> Option<usize> {
+    /// Worth of a hand for the next builds. Each card counts one time only: first for the top
+    /// build, then for the second build, then as a spare. Spare cards have less value, and a spare
+    /// that has a good harbor rate is cheaper to give away.
+    fn hand_utility(&self, cands: &[Candidate], hand: &[u8; 5]) -> f32 {
+        const PLAN_CARD: [f32; 2] = [1.0, 0.5];
+        const PLAN_DONE: [f32; 2] = [0.8, 0.3];
+        const SPARE: [f32; 4] = [0.35, 0.25, 0.15, 0.1];
+        let mut left = *hand;
+        let mut u = 0.0;
+        for (i, c) in cands.iter().take(2).enumerate() {
+            let mut missing = 0;
+            for r in 0..5 {
+                let used = left[r].min(c.cost[r]);
+                left[r] -= used;
+                missing += c.cost[r] - used;
+                u += used as f32 * PLAN_CARD[i] * self.card_worth(r);
+            }
+            u += PLAN_DONE[i]
+                * match missing {
+                    0 => 1.0,
+                    1 => 0.35,
+                    _ => 0.0,
+                };
+        }
+        for r in 0..5 {
+            let harbor = match self.g.trade_rate(self.me, r) {
+                2 => 0.7,
+                3 => 0.85,
+                _ => 1.0,
+            };
+            for k in 0..left[r] as usize {
+                u += SPARE[k.min(3)] * harbor * self.card_worth(r);
+            }
+        }
+        u
+    }
+
+    /// Change in hand utility when this seat receives `gain` and pays `loss`. `None` when the seat
+    /// cannot pay.
+    fn trade_net(&self, cands: &[Candidate], gain: &[u8; 5], loss: &[u8; 5]) -> Option<f32> {
+        let h = self.g.hands[self.me];
+        let after = swap_cards(&h, gain, loss)?;
+        Some(self.hand_utility(cands, &after) - self.hand_utility(cands, &h))
+    }
+
+    /// Net utility that a trade must reach before this seat accepts it. A generous bot has a lower
+    /// bar, and a very generous bot (more than about 0.73) accepts a small loss.
+    fn accept_bar(&self) -> f32 {
+        0.40 - 0.55 * self.p.generosity
+    }
+
+    /// Extra net utility that a trade with `other` must give, because the trade also helps `other`.
+    /// `None` means that `other` is too near the win for any trade.
+    fn leader_cost(&self, other: usize) -> Option<f32> {
         let g = self.g;
-        if !g.legal_actions().contains(&A_DOMESTIC) {
+        let vp = g.public_vp(other);
+        let win = g.config.vp_to_win;
+        if vp + 2 >= win {
             return None;
         }
-        let top = cands.first()?;
-        let missing = self.missing(&top.cost);
-        if missing.iter().sum::<u8>() == 0 {
+        let lead = vp.saturating_sub(g.public_vp(self.me)) as f32;
+        Some(0.05 * lead + if vp + 3 >= win { 0.2 } else { 0.0 })
+    }
+
+    /// True when the trade lets this seat complete a winning build in the current turn.
+    fn trade_wins_now(&self, cands: &[Candidate], gain: &[u8; 5], loss: &[u8; 5]) -> bool {
+        let g = self.g;
+        if g.current as usize != self.me || g.vp(self.me) + 1 < g.config.vp_to_win {
+            return false;
+        }
+        let Some(after) = swap_cards(&g.hands[self.me], gain, loss) else {
+            return false;
+        };
+        cands.iter().any(|c| matches!(c.kind, Kind::City | Kind::Settlement) && (0..5).all(|r| after[r] >= c.cost[r]))
+    }
+
+    /// Estimate (0..1) that `other` holds `want` and is ready to take `give`. This uses only the
+    /// card tracker and the public board, not the hidden hand.
+    fn partner_interest(&self, other: usize, other_pips: &[f32; 5], give: &[u8; 5], want: usize) -> f32 {
+        let known = &self.g.tracker.known[self.me][other];
+        let hold = match known[want] {
+            0 if self.g.tracker.unknown[self.me][other] > 0 => 0.3,
+            0 => 0.0,
+            1 => 0.6,
+            _ => 1.0,
+        };
+        let lack = (0..5)
+            .filter(|&r| give[r] > 0)
+            .map(|r| if known[r] == 0 { 1.0 } else { 0.5 } * if other_pips[r] < 3.0 { 1.0 } else { 0.7 })
+            .fold(0.0, f32::max);
+        let sweet = if give.iter().sum::<u8>() > 1 { 1.4 } else { 1.0 };
+        (hold * lack * sweet).min(1.0)
+    }
+
+    fn pips_of(&self, seat: usize) -> [f32; 5] {
+        let g = self.g;
+        let mut out = [0f32; 5];
+        for v in 0..NUM_VERTICES {
+            if g.owner(v) == Some(seat) {
+                let mult = if g.is_city(v) { 2.0 } else { 1.0 };
+                let vp = g.board.vertex_pips(v);
+                for r in 0..5 {
+                    out[r] += vp[r] as f32 * mult;
+                }
+            }
+        }
+        out
+    }
+
+    /// The offer that this seat wants to make now, as `(give, want)`.
+    ///
+    /// The result depends only on the game state, so each compose step finds the same offer again.
+    /// The number of offers already made in this turn selects the rank, so a refused offer is not
+    /// repeated in the same turn.
+    fn offer_plan(&self, cands: &[Candidate]) -> Option<([u8; 5], [u8; 5])> {
+        const MIN_NET: f32 = 0.3;
+        const MIN_INTEREST: f32 = 0.5;
+        let g = self.g;
+        if g.domestic_offers >= MAX_BOT_OFFERS {
             return None;
         }
         let h = g.hands[self.me];
-        let surplus_r = (0..5)
-            .filter(|&r| h[r] > top.cost[r] && missing[r] == 0)
-            .max_by(|&a, &b| (h[a] as f32 * self.res_value(a)).total_cmp(&(h[b] as f32 * self.res_value(b))))?;
-        let need_r = (0..5).filter(|&r| missing[r] > 0).max_by(|&a, &b| self.res_value(a).total_cmp(&self.res_value(b)))?;
-        // Prefer domestic when bank rate is harsh and someone might hold the card.
-        let bank_ok = self.trade_toward(&top.cost, &top.cost).is_some();
-        if bank_ok && rng.unit() < 0.85 {
-            return None;
+        let partners: Vec<(usize, [f32; 5], bool)> = (0..4)
+            .filter(|&o| o != self.me && g.hand_total(o) > 0)
+            .map(|o| (o, self.pips_of(o), self.leader_cost(o).is_some()))
+            .collect();
+        let mut plans: Vec<(f32, [u8; 5], [u8; 5])> = Vec::new();
+        for (i, target) in cands.iter().take(2).enumerate() {
+            let missing = self.missing(&target.cost);
+            let total_missing: u8 = missing.iter().sum();
+            // Offer only when one card completes the build. This keeps the number of offers small.
+            if total_missing != 1 {
+                continue;
+            }
+            // Cards above the cost of the top build (and of the target) are the true surplus.
+            let surplus: [u8; 5] = std::array::from_fn(|r| {
+                let reserve = if i == 0 { target.cost[r] } else { target.cost[r].max(cands[0].cost[r]) };
+                h[r].saturating_sub(reserve)
+            });
+            for want in (0..5).filter(|&r| missing[r] > 0) {
+                let mut ask = [0u8; 5];
+                ask[want] = 1;
+                for a in (0..5).filter(|&r| r != want && surplus[r] > 0) {
+                    let mut single = [0u8; 5];
+                    single[a] = 1;
+                    let mut gives = vec![single];
+                    for b in (a..5).filter(|&r| r != want) {
+                        let mut pair = single;
+                        pair[b] += 1;
+                        if pair[b] <= surplus[b] {
+                            gives.push(pair);
+                        }
+                    }
+                    for give in gives {
+                        if plans.iter().any(|p| p.1 == give && p.2 == ask) {
+                            continue;
+                        }
+                        let Some(net) = self.trade_net(cands, &ask, &give) else { continue };
+                        if net < MIN_NET {
+                            continue;
+                        }
+                        let wins = self.trade_wins_now(cands, &ask, &give);
+                        let interest = partners
+                            .iter()
+                            .filter(|p| p.2 || wins)
+                            .map(|(o, pips, _)| self.partner_interest(*o, pips, &give, want))
+                            .fold(0.0, f32::max);
+                        if interest >= MIN_INTEREST {
+                            plans.push((net * interest, give, ask));
+                        }
+                    }
+                }
+            }
         }
-        if h[surplus_r] == 0 {
-            return None;
-        }
-        // Keep open rate modest so training games stay short.
-        if rng.unit() < 0.55 {
-            return None;
-        }
-        let _ = (surplus_r, need_r);
-        Some(A_DOMESTIC)
+        plans.sort_by(|a, b| b.0.total_cmp(&a.0));
+        plans.get(g.domestic_offers as usize).map(|p| (p.1, p.2))
     }
 
-    fn domestic_compose(&self, rng: &mut Rng) -> usize {
+    /// Open a domestic trade when a sensible offer exists. The random gate keeps the number of
+    /// offers in a game near the human number.
+    fn consider_domestic_open(&self, cands: &[Candidate], rng: &mut Rng) -> Option<usize> {
+        const OPEN_RATE: f64 = 0.25;
         let g = self.g;
-        let legal = g.legal_actions();
+        if !g.is_legal(A_DOMESTIC) || self.offer_plan(cands).is_none() {
+            return None;
+        }
+        // Opponents refuse a seat that is near the win, so such a seat seldom asks.
+        let near_win = g.public_vp(self.me) + 2 >= g.config.vp_to_win;
+        let rate = if near_win { OPEN_RATE * 0.3 } else { OPEN_RATE };
+        (rng.unit() < rate).then_some(A_DOMESTIC)
+    }
+
+    /// Counter-offer to the standing offer, as `(give, want)` from this seat's view.
+    ///
+    /// This seat gives the cards that the proposer asked for, and asks for a different card that
+    /// the proposer is known to hold, or for one more card. `None` when the offer is not close or
+    /// when no fair counter reaches the accept bar.
+    fn counter_plan(&self, cands: &[Candidate], d: &DomesticTrade) -> Option<([u8; 5], [u8; 5])> {
+        const CLOSE: f32 = 0.6;
+        let bar = self.accept_bar().max(0.0) + self.leader_cost(d.proposer as usize)?;
+        let give = d.offer_want;
+        let paid: u8 = give.iter().sum();
+        if paid > 2 || self.trade_net(cands, &d.offer_give, &give)? < bar - CLOSE {
+            return None;
+        }
+        let known = self.g.tracker.known[self.me][d.proposer as usize];
+        let holds = |want: &[u8; 5]| (0..5).all(|r| known[r].max(d.offer_give[r]) >= want[r]);
+        let mut best: Option<(f32, [u8; 5])> = None;
+        for r in (0..5).filter(|&r| give[r] == 0) {
+            let mut swap = [0u8; 5];
+            swap[r] = paid;
+            let mut extra = d.offer_give;
+            extra[r] += 1;
+            for want in [swap, extra] {
+                let asked: u8 = want.iter().sum();
+                if want == d.offer_give || asked > paid + 1 || !holds(&want) {
+                    continue;
+                }
+                let Some(net) = self.trade_net(cands, &want, &give) else { continue };
+                // The proposer confirms an equal number of cards more often, so ask for an
+                // additional card only when there is no good equal swap.
+                let score = net - if asked > paid { 1.0 } else { 0.0 };
+                if net >= bar && best.map_or(true, |(s, _)| score > s) {
+                    best = Some((score, want));
+                }
+            }
+        }
+        best.map(|(_, want)| (give, want))
+    }
+
+    /// Edit the draft one card at a time until it matches the planned offer, then submit it. Cancel
+    /// when there is no good offer.
+    fn domestic_compose(&self) -> usize {
+        let g = self.g;
         let d = g.domestic.as_ref().expect("compose");
-        if legal.contains(&A_TRADE_SUBMIT) && d.offer_ok() {
-            // Submit a sensible swap, or any legal offer once edits run short.
-            let cands = self.candidates();
-            let top = cands.first().map(|c| c.cost).unwrap_or([0; 5]);
-            let miss = self.missing(&top);
-            let helps = (0..5).any(|r| d.want[r] > 0 && miss[r] > 0);
-            let gives_surplus = (0..5).any(|r| d.give[r] > 0 && self.g.hands[self.me][r] > top[r]);
-            let edits_tight = g.compose_edits + 2 >= g.config.max_compose_edits;
-            if (helps && gives_surplus)
-                || (d.is_counter && self.bag_value(&d.want) + 0.05 >= self.bag_value(&d.give))
-                || edits_tight
-            {
-                return A_TRADE_SUBMIT;
-            }
-        }
-        // Grow the draft toward missing / surplus.
         let cands = self.candidates();
-        let top = cands.first().map(|c| c.cost).unwrap_or([0; 5]);
-        let miss = self.missing(&top);
-        for r in 0..5 {
-            if miss[r] > 0 && legal.contains(&(A_TRADE_WANT_INC + r)) {
-                return A_TRADE_WANT_INC + r;
-            }
+        let plan = if d.is_counter { self.counter_plan(&cands, d) } else { self.offer_plan(&cands) };
+        let Some((give, want)) = plan else {
+            return A_TRADE_CANCEL;
+        };
+        // Remove cards first, because a resource cannot be on the two sides at the same time.
+        let edit = (0..5)
+            .find_map(|r| {
+                if d.give[r] > give[r] {
+                    Some(A_TRADE_GIVE_DEC + r)
+                } else if d.want[r] > want[r] {
+                    Some(A_TRADE_WANT_DEC + r)
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                (0..5).find_map(|r| {
+                    if d.give[r] < give[r] {
+                        Some(A_TRADE_GIVE_INC + r)
+                    } else if d.want[r] < want[r] {
+                        Some(A_TRADE_WANT_INC + r)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or(A_TRADE_SUBMIT);
+        if g.is_legal(edit) {
+            edit
+        } else {
+            A_TRADE_CANCEL
         }
-        for r in (0..5).rev() {
-            let surplus = self.g.hands[self.me][r].saturating_sub(top[r]);
-            if surplus > 0 && legal.contains(&(A_TRADE_GIVE_INC + r)) {
-                return A_TRADE_GIVE_INC + r;
-            }
-        }
-        // Counter with a simple high-value ask.
-        for r in 0..5 {
-            if legal.contains(&(A_TRADE_WANT_INC + r)) {
-                return A_TRADE_WANT_INC + r;
-            }
-        }
-        for r in 0..5 {
-            if legal.contains(&(A_TRADE_GIVE_INC + r)) {
-                return A_TRADE_GIVE_INC + r;
-            }
-        }
-        if legal.contains(&A_TRADE_SUBMIT) {
-            return A_TRADE_SUBMIT;
-        }
-        let _ = rng;
-        A_TRADE_CANCEL
     }
 
     fn domestic_respond(&self) -> usize {
         let g = self.g;
-        let legal = g.legal_actions();
         let d = g.domestic.as_ref().expect("respond");
-        let recv = self.bag_value(&d.offer_give);
-        let pay = self.bag_value(&d.offer_want);
+        let Some(leader_cost) = self.leader_cost(d.proposer as usize) else {
+            return A_TRADE_REJECT;
+        };
         let cands = self.candidates();
-        let top = cands.first().map(|c| c.cost).unwrap_or([0; 5]);
-        let miss = self.missing(&top);
-        let helps_build = (0..5).any(|r| d.offer_give[r] > 0 && miss[r] > 0);
-        let ratio_ok = recv + if helps_build { 0.35 } else { 0.0 } >= pay * 0.95;
-        if ratio_ok && legal.contains(&A_TRADE_ACCEPT) {
+        // The hand of this seat includes the cards when `trade_net` gives a value.
+        let Some(net) = self.trade_net(&cands, &d.offer_give, &d.offer_want) else {
+            return A_TRADE_REJECT;
+        };
+        if net >= self.accept_bar() + leader_cost {
             return A_TRADE_ACCEPT;
         }
-        // Occasional counter when the offer is bad and we still need cards for a build.
-        if legal.contains(&A_DOMESTIC) && miss.iter().sum::<u8>() > 0 && recv + 0.2 < pay {
-            let they_want_ok = (0..5).any(|r| d.offer_want[r] > 0 && g.hands[self.me][r] > top[r]);
-            if they_want_ok {
-                return A_DOMESTIC;
-            }
+        if g.is_legal(A_DOMESTIC) && self.counter_plan(&cands, d).is_some() {
+            return A_DOMESTIC;
         }
         A_TRADE_REJECT
     }
 
+    /// Complete the trade with the partner that gives the best net utility. Cancel when each
+    /// partner costs more than the generosity slack.
     fn domestic_confirm(&self) -> usize {
         let g = self.g;
-        let legal = g.legal_actions();
         let d = g.domestic.as_ref().expect("confirm");
+        let cands = self.candidates();
+        let slack = 0.2 * self.p.generosity;
         let mut best = (f32::NEG_INFINITY, A_TRADE_CANCEL);
-        for &a in &legal {
-            if !(A_TRADE_CONFIRM..A_TRADE_GIVE_INC).contains(&a) {
-                continue;
-            }
-            let rel = a - A_TRADE_CONFIRM + 1;
-            let partner = (d.proposer as usize + rel) % 4;
+        for partner in d.confirmable_partners(&g.hands) {
             let (gain, loss) = match &d.replies[partner] {
                 TradeReply::Accept => (d.offer_want, d.offer_give),
                 TradeReply::Counter { give, want } => (*give, *want),
                 _ => continue,
             };
-            let score = self.bag_value(&gain) - self.bag_value(&loss);
+            let Some(net) = self.trade_net(&cands, &gain, &loss) else { continue };
+            let score = match self.leader_cost(partner) {
+                _ if self.trade_wins_now(&cands, &gain, &loss) => f32::MAX,
+                Some(cost) => net - cost,
+                None => continue,
+            };
             if score > best.0 {
-                best = (score, a);
+                best = (score, A_TRADE_CONFIRM + (partner + 4 - d.proposer as usize) % 4 - 1);
             }
         }
-        if best.0 >= -0.05 {
+        if best.0 >= -slack {
             best.1
         } else {
             A_TRADE_CANCEL
@@ -719,6 +913,15 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// Hand after it receives `gain` and pays `loss`, or `None` when it cannot pay.
+fn swap_cards(hand: &[u8; 5], gain: &[u8; 5], loss: &[u8; 5]) -> Option<[u8; 5]> {
+    let mut out = *hand;
+    for r in 0..5 {
+        out[r] = out[r].checked_sub(loss[r])? + gain[r];
+    }
+    Some(out)
+}
+
 pub fn decide(g: &Game, p: &Params, rng: &mut Rng) -> usize {
     let me = g.acting_seat();
     let ctx = Ctx::new(g, me, p);
@@ -746,10 +949,30 @@ pub fn decide(g: &Game, p: &Params, rng: &mut Rng) -> usize {
         Phase::Steal => ctx.steal_action(),
         Phase::RoadBuilding => ctx.best_road_action(),
         Phase::YearOfPlenty | Phase::Monopoly => ctx.choose_resource(),
-        Phase::TradeCompose => ctx.domestic_compose(rng),
+        Phase::TradeCompose => ctx.domestic_compose(),
         Phase::TradeRespond => ctx.domestic_respond(),
         Phase::TradeConfirm => ctx.domestic_confirm(),
         Phase::GameOver => panic!("no action after game over"),
+    }
+}
+
+/// Chance that the Easy bot takes a trade. It looks only at card counts: a card that it does not
+/// hold is good, and a card that it has two or more of is cheap. It does not examine its builds.
+fn easy_accept_chance(g: &Game, me: usize, other: usize, gain: &[u8; 5], loss: &[u8; 5]) -> f64 {
+    let hand = g.hands[me];
+    let fills_gap = (0..5).any(|r| gain[r] > 0 && hand[r] == 0);
+    let pays_spare = (0..5).all(|r| loss[r] == 0 || hand[r] > loss[r]);
+    let fair = gain.iter().sum::<u8>() >= loss.iter().sum::<u8>();
+    let chance = match (fair, fills_gap, pays_spare) {
+        (true, true, true) => 0.7,
+        (true, true, false) | (true, false, true) => 0.25,
+        _ => 0.05,
+    };
+    let near_win = g.public_vp(other) + 2 >= g.config.vp_to_win;
+    if near_win {
+        chance * 0.25
+    } else {
+        chance
     }
 }
 
@@ -816,22 +1039,24 @@ pub fn decide_easy(g: &Game, rng: &mut Rng) -> usize {
             A_END_TURN
         }
         Phase::TradeCompose => {
-            // Prefer a short offer: one give and one want, then submit.
+            // A short offer: one card that this seat holds most of, for one card that it holds
+            // least of.
             if legal.contains(&A_TRADE_SUBMIT) {
                 return A_TRADE_SUBMIT;
             }
-            let incs: Vec<usize> = legal
-                .iter()
-                .copied()
-                .filter(|&a| (A_TRADE_GIVE_INC..A_TRADE_GIVE_DEC).contains(&a) || (A_TRADE_WANT_INC..A_TRADE_WANT_DEC).contains(&a))
-                .collect();
-            if !incs.is_empty() {
-                return pick(rng, &incs);
+            let d = g.domestic.as_ref().expect("compose");
+            let hand = g.hands[me];
+            let give = (0..5).filter(|&r| legal.contains(&(A_TRADE_GIVE_INC + r))).max_by_key(|&r| hand[r]);
+            let want = (0..5).filter(|&r| legal.contains(&(A_TRADE_WANT_INC + r))).min_by_key(|&r| hand[r]);
+            match (give, want) {
+                (Some(r), _) if d.give == [0; 5] => A_TRADE_GIVE_INC + r,
+                (_, Some(r)) if d.want == [0; 5] => A_TRADE_WANT_INC + r,
+                _ => A_TRADE_CANCEL,
             }
-            A_TRADE_CANCEL
         }
         Phase::TradeRespond => {
-            if legal.contains(&A_TRADE_ACCEPT) && rng.unit() < 0.45 {
+            let d = g.domestic.as_ref().expect("respond");
+            if legal.contains(&A_TRADE_ACCEPT) && rng.unit() < easy_accept_chance(g, me, d.proposer as usize, &d.offer_give, &d.offer_want) {
                 return A_TRADE_ACCEPT;
             }
             // Counters are rare for Easy so games do not stall in compose wars.
@@ -841,9 +1066,16 @@ pub fn decide_easy(g: &Game, rng: &mut Rng) -> usize {
             A_TRADE_REJECT
         }
         Phase::TradeConfirm => {
-            let confs: Vec<usize> = legal.iter().copied().filter(|&a| (A_TRADE_CONFIRM..A_TRADE_GIVE_INC).contains(&a)).collect();
-            if !confs.is_empty() && rng.unit() < 0.7 {
-                return pick(rng, &confs);
+            let d = g.domestic.as_ref().expect("confirm");
+            for partner in d.confirmable_partners(&g.hands) {
+                let chance = match &d.replies[partner] {
+                    TradeReply::Accept => 0.8,
+                    TradeReply::Counter { give, want } => easy_accept_chance(g, me, partner, give, want),
+                    _ => 0.0,
+                };
+                if rng.unit() < chance {
+                    return A_TRADE_CONFIRM + (partner + 4 - me) % 4 - 1;
+                }
             }
             A_TRADE_CANCEL
         }

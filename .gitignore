@@ -5,6 +5,9 @@ __pycache__/
 *.so
 /data/*
 !/data/.gitkeep
+!/data/stac/
+/data/stac/**
+!/data/stac/.gitkeep
 /runs/*
 !/runs/.gitkeep
 /models/*.onnx

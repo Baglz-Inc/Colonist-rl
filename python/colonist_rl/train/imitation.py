@@ -2,6 +2,10 @@
 
 Bot games are generated online in Rust, so no dataset is stored. Every sample is augmented with a
 random board symmetry. Moves by the eventual winner get a higher weight.
+
+With `--trade-value-labels` (default on), TradeRespond accept/reject targets are soft-relabeled
+from value-head rollouts on cloned states so the policy learns which trades help win rate, not
+only heuristic reject bias. Use `--no-trade-value-labels` to copy teachers only.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ from colonist_rl.eval.arena import NetPolicy, vs_bots
 from colonist_rl.models import gnn
 from colonist_rl.models.gnn import CatanNet, masked_logits
 from colonist_rl.models.symmetry import Symmetries
+from colonist_rl.train.trade_labels import relabel_trade_actions_in_chunk
 
 TEACHERS = ["Balanced", "OwsPlus", "DevCardRush", "CityEngine", "RoadBuilder", "PortMaster", "BoardAdaptive"]
 
@@ -82,6 +87,23 @@ def main(argv=None):
     ap.add_argument("--eval-games", type=int, default=2000)
     ap.add_argument("--out", default="runs/imitation")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument(
+        "--init",
+        default=None,
+        help="optional warm-start checkpoint (also tries models/hard.pt when present)",
+    )
+    ap.add_argument(
+        "--trade-value-labels",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="soft-relabel TradeRespond accept/reject from value-head rollouts (default on)",
+    )
+    ap.add_argument(
+        "--trade-label-delta",
+        type=float,
+        default=0.02,
+        help="min |winprob accept - reject| to override the teacher trade action",
+    )
     args = ap.parse_args(argv)
 
     dev = device()
@@ -90,7 +112,13 @@ def main(argv=None):
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     tb = SummaryWriter(out / "tb")
-    net = CatanNet(args.hidden, args.layers).to(dev)
+    init_candidates = [p for p in (args.init, "models/hard.pt") if p]
+    init_path = next((p for p in init_candidates if Path(p).exists()), None)
+    if init_path:
+        net = gnn.load(init_path, dev)
+        print(f"warm-start from {init_path}")
+    else:
+        net = CatanNet(args.hidden, args.layers).to(dev)
     opt = torch.optim.AdamW(net.parameters(), lr=args.lr, weight_decay=1e-4)
     total_steps_est = args.chunks * args.epochs_per_chunk * (args.games_per_chunk * 210 // args.batch)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=args.lr, total_steps=max(10, total_steps_est), pct_start=0.05)
@@ -102,7 +130,19 @@ def main(argv=None):
     t0 = time.time()
     for chunk in range(args.chunks):
         rows = rng.integers(0, len(TEACHERS), (256, 4))
-        data = ce.generate_bot_games(args.games_per_chunk, TEACHERS, args.seed * 100_003 + chunk, rows, args.tuned_dir)
+        chunk_seed = args.seed * 100_003 + chunk
+        data = ce.generate_bot_games(args.games_per_chunk, TEACHERS, chunk_seed, rows, args.tuned_dir)
+        if args.trade_value_labels:
+            trade_st = relabel_trade_actions_in_chunk(
+                data,
+                net,
+                dev,
+                chunk_seed,
+                rows,
+                delta_threshold=args.trade_label_delta,
+            )
+            if chunk == 0 or (chunk + 1) % 10 == 0:
+                print(f"trade labels chunk {chunk + 1}: {trade_st}", flush=True)
         for _ in range(args.epochs_per_chunk):
             for idx in batches(data, args.batch, rng):
                 if step >= total_steps_est:

@@ -1,8 +1,9 @@
 //! Duplicate-board tournaments: each board and dice seed is played in all 4 seat rotations.
 
 use crate::bot::Bot;
+use catan_core::action::*;
 use catan_core::topology::NUM_VERTICES;
-use catan_core::{Config, Game, Rng};
+use catan_core::{Config, Game, Phase, Rng};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +22,28 @@ pub struct GameRecord {
     pub knights: [u8; 4],
     /// Production pips per resource of each seat's 2 starting settlements.
     pub start_pips: [[u8; 5]; 4],
+    /// Player trades that a seat opened in its main phase. This includes cancelled drafts.
+    #[serde(default)]
+    pub domestic_opens: u32,
+    #[serde(default)]
+    pub accepts: u32,
+    /// Refused offers. This includes the forced refusals of a seat that has no other reply.
+    #[serde(default)]
+    pub rejects: u32,
+    #[serde(default)]
+    pub counters: u32,
+    /// Completed player trades.
+    #[serde(default)]
+    pub confirms: u32,
+}
+
+#[derive(Default)]
+struct TradeCounts {
+    opens: u32,
+    accepts: u32,
+    rejects: u32,
+    counters: u32,
+    confirms: u32,
 }
 
 pub fn play_game(seed: u64, bots: [&Bot; 4], config: &Config) -> GameRecord {
@@ -29,6 +52,8 @@ pub fn play_game(seed: u64, bots: [&Bot; 4], config: &Config) -> GameRecord {
     let mut start_pips = [[0u8; 5]; 4];
     let mut captured = false;
     let mut steps = 0;
+    let mut trades = TradeCounts::default();
+    g.record = true;
     g.advance_forced();
     while !g.is_over() && steps < MAX_STEPS {
         if !captured && g.turn >= 1 {
@@ -37,8 +62,25 @@ pub fn play_game(seed: u64, bots: [&Bot; 4], config: &Config) -> GameRecord {
         }
         let s = g.acting_seat();
         let a = bots[s].act(&g, &mut rngs[s]);
+        // The same action opens an offer in the main phase and a counter in the reply phase.
+        if a == A_DOMESTIC {
+            if g.phase == Phase::Main {
+                trades.opens += 1;
+            } else {
+                trades.counters += 1;
+            }
+        }
         if let Err(e) = g.step(a) {
             panic!("bot {} chose an illegal action: {e}", bots[s].name());
+        }
+        // The history also has the forced moves that `step` applied.
+        for step in g.history.drain(..) {
+            match step.action as usize {
+                A_TRADE_ACCEPT => trades.accepts += 1,
+                A_TRADE_REJECT => trades.rejects += 1,
+                x if (A_TRADE_CONFIRM..A_TRADE_GIVE_INC).contains(&x) => trades.confirms += 1,
+                _ => {}
+            }
         }
         steps += 1;
     }
@@ -53,6 +95,11 @@ pub fn play_game(seed: u64, bots: [&Bot; 4], config: &Config) -> GameRecord {
         dev_bought: g.dev_bought,
         knights: g.knights,
         start_pips,
+        domestic_opens: trades.opens,
+        accepts: trades.accepts,
+        rejects: trades.rejects,
+        counters: trades.counters,
+        confirms: trades.confirms,
     };
     for s in 0..4 {
         rec.vp[s] = g.vp(s);
@@ -80,6 +127,31 @@ fn starting_pips(g: &Game) -> [[u8; 5]; 4] {
 pub struct TableGame {
     pub seats: [usize; 4],
     pub record: GameRecord,
+}
+
+/// Mean player-trade counts for each game.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct TradeSummary {
+    pub opens_per_game: f64,
+    pub accepts_per_game: f64,
+    pub rejects_per_game: f64,
+    pub counters_per_game: f64,
+    pub confirms_per_game: f64,
+    /// Part of the games (0..1) that have one or more completed player trades.
+    pub games_with_trade: f64,
+}
+
+pub fn trade_summary(games: &[TableGame]) -> TradeSummary {
+    let n = games.len().max(1) as f64;
+    let mean = |f: fn(&GameRecord) -> u32| games.iter().map(|g| f(&g.record) as f64).sum::<f64>() / n;
+    TradeSummary {
+        opens_per_game: mean(|r| r.domestic_opens),
+        accepts_per_game: mean(|r| r.accepts),
+        rejects_per_game: mean(|r| r.rejects),
+        counters_per_game: mean(|r| r.counters),
+        confirms_per_game: mean(|r| r.confirms),
+        games_with_trade: mean(|r| (r.confirms > 0) as u32),
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]

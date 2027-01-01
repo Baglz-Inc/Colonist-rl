@@ -23,6 +23,7 @@ from colonist_rl import catan_engine as ce
 from colonist_rl.eval.search import BotController, NetController, SearchController
 from colonist_rl.eval.trade import trade_advice
 from colonist_rl.models import gnn
+from colonist_rl.server.human_trade_log import maybe_log_human_trade
 
 C = ce.constants()
 TOPO = ce.topology_arrays()
@@ -361,6 +362,19 @@ class Session:
     async def apply(self, a: int):
         g = self.game
         seat = g.acting_seat()
+        st_before = json.loads(g.state_json())
+        dom_before = st_before.get("domestic") or {}
+        maybe_log_human_trade(
+            ROOT,
+            seats=self.seats,
+            seat=seat,
+            action=a,
+            phase=st_before.get("phase", ""),
+            offer_give=dom_before.get("offer_give"),
+            offer_want=dom_before.get("offer_want"),
+            seed=self.seed,
+            replay_id=self.rid,
+        )
         g.step(a)
         self.actions.append(a)
         self.record(seat, a)

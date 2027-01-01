@@ -43,6 +43,14 @@ def linear(start: float, end: float, frac: float, until: float) -> float:
     return start + (end - start) * x
 
 
+def resolve_init_path(init_arg: str) -> str | None:
+    """Warm-start checkpoint: explicit --init, then models/hard.pt, then runs/imitation/model.pt."""
+    for p in (init_arg, "models/hard.pt", "runs/imitation/model.pt"):
+        if p and Path(p).exists():
+            return p
+    return None
+
+
 class League:
     """Snapshot pool with prioritized fictitious self-play: harder opponents are drawn more."""
 
@@ -129,9 +137,10 @@ class Trainer:
         self.out = Path(args.out)
         self.out.mkdir(parents=True, exist_ok=True)
         self.tb = SummaryWriter(self.out / "tb")
-        if args.init and Path(args.init).exists():
-            self.net = gnn.load(args.init, self.dev)
-            self.anchor = gnn.load(args.init, self.dev).eval()
+        init_path = resolve_init_path(args.init)
+        if init_path:
+            self.net = gnn.load(init_path, self.dev)
+            self.anchor = gnn.load(init_path, self.dev).eval()
         else:
             self.net = CatanNet(args.hidden, args.layers).to(self.dev)
             self.anchor = None
@@ -256,7 +265,11 @@ class Trainer:
         idx_all = np.nonzero(data["closed"])[0]
         if len(idx_all) < a.minibatch:
             return {}
-        kl_coef = linear(a.kl_anchor, 0.0, frac, a.anchor_until) if self.anchor is not None else 0.0
+        if self.anchor is not None:
+            kl_decay = linear(a.kl_anchor, 0.0, frac, a.anchor_until)
+            kl_coef = max(a.kl_floor, kl_decay)
+        else:
+            kl_coef = 0.0
         lr = a.lr * (1.0 - 0.9 * frac)
         for g in self.opt.param_groups:
             g["lr"] = lr
@@ -446,6 +459,12 @@ def main(argv=None):
     ap.add_argument("--value-head-coef", type=float, default=0.25)
     ap.add_argument("--max-grad-norm", type=float, default=0.5)
     ap.add_argument("--kl-anchor", type=float, default=0.1)
+    ap.add_argument(
+        "--kl-floor",
+        type=float,
+        default=0.02,
+        help="minimum KL anchor coef when an imitation anchor exists; limits collapse to always-reject",
+    )
     ap.add_argument("--anchor-until", type=float, default=0.5, help="run fraction where the KL anchor reaches 0")
     ap.add_argument("--vp-shaping", type=float, default=0.05)
     ap.add_argument("--shaping-until", type=float, default=0.3)

@@ -7,7 +7,7 @@ use catan_bots::Bot;
 use catan_core::action::*;
 use catan_core::obs::{self, EDGE_LEN, GLOBAL_F, PRIV_F, TILE_LEN, VERTEX_LEN};
 use catan_core::topology::{topology, NUM_EDGES, NUM_TILES, NUM_VERTICES};
-use catan_core::{Board, Config, Game, Rng, NUM_ACTIONS, NUM_TOTAL_ACTIONS};
+use catan_core::{Board, Config, Game, Phase, Rng, NUM_ACTIONS, NUM_TOTAL_ACTIONS};
 use numpy::{IntoPyArray, PyArrayMethods, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -387,6 +387,8 @@ fn generate_bot_games<'py>(
         bot: i64,
         game: i64,
         winner_rel: i64,
+        /// Engine JSON at TradeRespond (empty otherwise) for value-head trade labels.
+        respond_json: String,
     }
     let games: Vec<Vec<Sample>> = py.allow_threads(|| {
         (0..num_games)
@@ -409,7 +411,21 @@ fn generate_bot_games<'py>(
                     if !micro && mask.iter().filter(|&&m| m).count() > 1 {
                         let mut o = vec![0f32; OBS_LEN];
                         encode_into(&g, s, &mut o);
-                        out.push(Sample { obs: o, mask, action: a as i64, seat: s as i64, bot: seating[s] as i64, game: gi as i64, winner_rel: -1 });
+                        let respond_json = if g.phase == Phase::TradeRespond {
+                            serde_json::to_string(&g).unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        out.push(Sample {
+                            obs: o,
+                            mask,
+                            action: a as i64,
+                            seat: s as i64,
+                            bot: seating[s] as i64,
+                            game: gi as i64,
+                            winner_rel: -1,
+                            respond_json,
+                        });
                     }
                     g.step(a).expect("bot action must be legal");
                     steps += 1;
@@ -437,6 +453,11 @@ fn generate_bot_games<'py>(
     d.set_item("bot", samples.iter().map(|s| s.bot).collect::<Vec<_>>().into_pyarray_bound(py))?;
     d.set_item("game", samples.iter().map(|s| s.game).collect::<Vec<_>>().into_pyarray_bound(py))?;
     d.set_item("winner_rel", samples.iter().map(|s| s.winner_rel).collect::<Vec<_>>().into_pyarray_bound(py))?;
+    // Python list of strings (empty when the sample is not TradeRespond).
+    d.set_item(
+        "respond_json",
+        samples.iter().map(|s| s.respond_json.clone()).collect::<Vec<String>>(),
+    )?;
     Ok(d)
 }
 

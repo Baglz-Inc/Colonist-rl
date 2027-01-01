@@ -5,6 +5,10 @@ legality checks. A game is accepted only when every action is legal, the engine 
 recorded winner, and the winner's VP total matches. Samples are taken from the acting seat's view
 only (hidden information stays hidden).
 
+Legal note: Colonist.io terms forbid scraping or using their platform data to train AI without
+written permission from Colonist. This loader is for optional local research only when you have
+rights to the files; do not use it to circumvent those terms.
+
 Usage:
     python -m colonist_rl.data.dataset_43k --games data/games --out data/43k_samples.npz
 """

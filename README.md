@@ -139,26 +139,40 @@ Design (warm-start friendly, ONNX kept):
 
 - Expand the policy head from 239 to 267 actions (`A_DOMESTIC` … `NUM_TOTAL_ACTIONS`).
 - Append trade state to the public global features (`GLOBAL_BASE_F` 114 + `TRADE_F` 40).
-- Load a legacy checkpoint (`models/hard.pt` if present) by padding `glob_in` columns and `other_head` rows; train from scratch when no file is present.
-- Insights trade advice clones the engine for accept-then-confirm versus reject, then reports win-probability deltas for you and for the offering seat.
-- Training enables `player_trade` in `VecEnv` / bot-game generation. Compose edits are capped (`max_compose_edits` = 16) and counters are capped (`MAX_TRADE_COUNTERS` = 1) so games stay short enough for PPO.
+- Load a legacy or trade-aware checkpoint (`models/hard.pt` if present) by padding `glob_in` / `other_head` when needed; train from scratch when no file is present.
+- Heuristic bots use production, next-build needs, scarcity, ports, and a per-bot `generosity` personality. They refuse trades that help a leader near 10 VP and support counters. Measured on 400 games (Balanced / OwsPlus / CityEngine / RoadBuilder, seed 42): **5.73 completed domestic trades per game** with trade ON (opens 8.12, accepts 6.57, rejects 15.01); mean turns 78.0 vs 84.0 with trade OFF. This is a bot-vs-bot rate, not a cited Colonist human baseline.
+- Imitation soft-relabels TradeRespond accept/reject with value-head rollouts on stored engine states (`--trade-value-labels`, default on). PPO keeps a KL anchor to the imitation policy with `--kl-floor` (default 0.02) so the policy does not collapse to always-reject.
+- Insights trade advice clones the engine for accept-then-confirm versus reject, then reports win-probability deltas.
+- Training enables `player_trade` in `VecEnv` / bot-game generation. Compose edits are capped (`max_compose_edits` = 16) and counters are capped (`MAX_TRADE_COUNTERS` = 1).
+- Opt-in human trade log: set `COLONIST_LOG_HUMAN_TRADES=1` to append web-UI human trade decisions to `runs/human_trades/*.jsonl`.
+
+### STAC human trade benchmark (held-out)
+
+The [STAC situated corpus](https://www.irit.fr/STAC/corpus.html) (JSettlers `.soclog` logs) is **CC BY-NC-SA 4.0**. Do not commit the data. Download and parse only:
+
+```bash
+python scripts/download_stac.py
+python -m colonist_rl.eval.stac_trade --root data/stac/stac-situated-2018-05-04
+```
+
+Parser output is **offer-level** (bags, seats, targets, coarse inventory hints). Full replay into this Rust engine is not faithful (JSettlers vs Colonist rules), so the benchmark scores accept/reject match on offer features only (`--model fair` / `always_accept` / `always_reject`). Cite Asher, Hunter, Morey, Benamara & Afantenos, LREC 2016 (the STAC corpus).
 
 ### Short validation (this VM)
 
 These runs prove the pipeline. They are not strength claims.
 
 ```bash
-# Imitation smoke (≈15 s train + eval time depends on --eval-games)
+# Imitation smoke (trade-value labels on; tiny net)
 python -m colonist_rl.train.imitation \
   --chunks 2 --games-per-chunk 80 --batch 128 --eval-games 32 \
   --out runs/imitation_trade_val --no-43k --hidden 64 --layers 2 --seed 0
 
-# PPO smoke (set --gate-games small; the last update always runs a gate)
+# PPO smoke (KL floor keeps a small imitation anchor)
 python -m colonist_rl.train.ppo \
   --init runs/imitation_trade_val/model.pt --out runs/ppo_trade_val \
   --updates 3 --envs 16 --steps 24 --epochs 1 --minibatch 128 \
   --gate-every 999 --gate-games 32 --snapshot-every 999 \
-  --hidden 64 --layers 2 --seed 1 --kl-anchor 0.05
+  --hidden 64 --layers 2 --seed 1 --kl-anchor 0.05 --kl-floor 0.02
 
 python scripts/eval_trade_model.py \
   --model runs/imitation_trade_val/model.pt --boards 24 \
@@ -169,28 +183,28 @@ python -m colonist_rl.export_onnx \
   --out runs/imitation_trade_val/hard.onnx
 ```
 
-Measured on this agent VM (CPU): imitation train ≈14 s for 2×80 games; PPO 3 updates ≈88 s including a 32-game gate; ONNX export parity max abs diff ≈3.8e-6. See `reports/trade_aware_val.md`.
+See `reports/trade_aware_val.md` for measured smoke times on this agent VM.
 
 ### Full train on Apple Silicon (owner Mac)
 
-Place the prior Hard weights at `models/hard.pt` when you want a warm start (optional). Earlier non-trade runs lived under `runs/ppo` and `runs/imitation`.
+Place the current trade-aware Hard weights at `models/hard.pt` when you want a warm start (recommended; file is not in the repo). Prefer **MPS** (else CPU).
 
 ```bash
-# Stage A — imitation with domestic trades in the teacher games
+# Stage A — imitation with domestic trades + value-head trade labels
+# Warm-starts from models/hard.pt when that file exists.
 python -m colonist_rl.train.imitation \
   --chunks 40 --games-per-chunk 1000 --batch 1024 \
-  --out runs/imitation_trade --seed 0
-# Expected runtime on M-series: on the order of the prior ~40k-game imitation (tens of minutes).
+  --out runs/imitation_trade --seed 0 --no-43k
+# Expected runtime on M-series: tens of minutes (similar class to prior ~40k-game imitation),
+# plus trade-label rollouts on TradeRespond samples.
 
-# Optional warm-start into PPO from models/hard.pt instead of imitation:
-# python -c "from colonist_rl.models import gnn; gnn.save(gnn.load('models/hard.pt'), 'runs/imitation_trade/model.pt')"
-
-# Stage B + C — PPO league then value refit
+# Stage B + C — PPO league (KL floor 0.02) then value refit
 python -m colonist_rl.train.ppo \
   --init runs/imitation_trade/model.pt --out runs/ppo_trade \
-  --updates 60 --envs 1024 --steps 128 --refit-value
-# Expected runtime: similar to the prior ~70 min laptop PPO (6M learner decisions class),
-# plus extra cost from trade phases (compose micro-actions). Prefer MPS.
+  --updates 60 --envs 1024 --steps 128 --kl-anchor 0.1 --kl-floor 0.02 \
+  --refit-value
+# Expected runtime: similar to the prior ~70 min laptop PPO (≈6M learner decisions class),
+# plus compose-phase cost. Prefer MPS on Apple Silicon.
 
 # Export for the web client
 python -m colonist_rl.export_onnx --model runs/ppo_trade/final.pt --out models/hard.onnx
@@ -201,11 +215,12 @@ cd web && npm run onnx-parity
 ### How to evaluate the new model versus current Hard
 
 ```bash
-# Win rate and trade activity (opens / accepts / rejects / confirms)
+# Same board seeds for model and baseline; model-seat trade counts; optional head-to-head
 python scripts/eval_trade_model.py \
   --model runs/ppo_trade/final.pt \
   --baseline models/hard.pt \
   --boards 512 \
+  --head-to-head \
   --out reports/trade_model_eval.json
 
 # Classic Hard vs 3 Medium tournament (break-even is 25%)
@@ -217,6 +232,9 @@ dev = 'mps' if torch.backends.mps.is_available() else 'cpu'
 net = gnn.load('runs/ppo_trade/final.pt', dev)
 print(vs_bots(NetPolicy(net, dev, greedy=True), ['Balanced'], 2000).fmt(0))
 "
+
+# Bot trade sanity (Rust)
+cargo test --release -p catan-bots --test trade_tournament -- --nocapture
 ```
 
 Record only measured win rates and trade counts. Do not publish strength claims from short validation runs.
@@ -262,7 +280,10 @@ The server loads the first model it finds: `models/hard.pt`, `runs/ppo/final.pt`
 - Without `models/hard.pt` (or another candidate path), Hard and Grandmaster use Medium. Win-chance bars stay flat at 25% when no model is loaded.
 - Trade-aware full training needs a long Mac (Apple Silicon) run; VM smoke runs only prove the pipeline.
 - The optional 43k Colonist dataset is not in the repo; see `python/colonist_rl/data/` for the validator. Synthetic 43k player trades still use `external_trade` and do not add domestic action samples.
+- **Do not scrape or train on Colonist.io data** (including any 43k export) without written permission from Colonist; their terms forbid that use. Leave the 43k loader unused unless you have rights to the files. Prefer bot-generated games and the STAC corpus (CC BY-NC-SA 4.0) for trade research.
 
 ## Licence
 
 [MIT](LICENSE) © 2026 William Baglole
+
+STAC corpus data (not shipped here) are **CC BY-NC-SA 4.0**; see `scripts/download_stac.py` and Asher et al., LREC 2016.

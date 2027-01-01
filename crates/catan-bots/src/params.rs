@@ -106,7 +106,15 @@ pub struct Params {
     pub longest_road_drive: f32,
     pub army_drive: f32,
     pub bank_trading: bool,
+    /// Trade personality (0..1). A higher value accepts weaker player trades.
+    #[serde(default = "default_generosity")]
+    pub generosity: f32,
     pub tactics: Tactics,
+}
+
+/// Generosity for parameter files that do not have the field.
+fn default_generosity() -> f32 {
+    0.55
 }
 
 impl Params {
@@ -178,6 +186,7 @@ fn base(name: &str, res_weight: [f32; 5]) -> Params {
         longest_road_drive: 0.3,
         army_drive: 0.3,
         bank_trading: true,
+        generosity: default_generosity(),
         tactics: Tactics::standard(),
     }
 }
@@ -195,6 +204,7 @@ pub fn ows_plus() -> Params {
         dev_pri: 0.8,
         army_drive: 0.6,
         longest_road_drive: 0.1,
+        generosity: 0.45,
         ..base("OwsPlus", [0.7, 0.7, 1.1, 1.4, 1.4])
     }
 }
@@ -208,6 +218,7 @@ pub fn dev_card_rush() -> Params {
         dev_pri: 1.8,
         army_drive: 1.0,
         longest_road_drive: 0.0,
+        generosity: 0.5,
         ..base("DevCardRush", [0.2, 0.2, 1.3, 1.3, 1.3])
     }
 }
@@ -220,6 +231,7 @@ pub fn city_engine() -> Params {
         road_pri: 0.4,
         dev_pri: 0.4,
         longest_road_drive: 0.1,
+        generosity: 0.4,
         ..base("CityEngine", [0.6, 0.6, 0.3, 1.6, 1.6])
     }
 }
@@ -233,6 +245,7 @@ pub fn road_builder() -> Params {
         dev_pri: 0.3,
         longest_road_drive: 1.0,
         army_drive: 0.0,
+        generosity: 0.65,
         ..base("RoadBuilder", [1.5, 1.5, 0.8, 0.9, 0.3])
     }
 }
@@ -243,6 +256,7 @@ pub fn port_master() -> Params {
         number_spread: 0.2,
         port_specific: 3.0,
         port_generic: 1.5,
+        generosity: 0.7,
         ..base("PortMaster", [1.0, 1.0, 1.0, 1.0, 1.0])
     }
 }
