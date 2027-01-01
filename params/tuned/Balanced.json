@@ -20,6 +20,7 @@
   "longest_road_drive": 0.45000002,
   "army_drive": 0.3,
   "bank_trading": true,
+  "generosity": 0.55,
   "tactics": {
     "robber_leader": true,
     "robber_phase_resource": false,
