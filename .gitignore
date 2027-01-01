@@ -8,6 +8,11 @@ __pycache__/
 !/data/stac/
 /data/stac/**
 !/data/stac/.gitkeep
+# Colonist raw games and converted tensors (obtain locally; do not commit).
+/data/colonist_43k/
+/data/colonist_43k_val/
+/data/games/
+/data/43k_samples.npz
 /runs/*
 !/runs/.gitkeep
 /models/*.onnx

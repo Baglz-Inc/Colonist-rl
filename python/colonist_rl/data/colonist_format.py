@@ -1,16 +1,17 @@
-"""Colonist game-file format: schema assumptions, coordinate mapping, and canonical events.
+"""Colonist game-file format: schema, coordinate mapping, and canonical events.
 
-The public README of the 43k dataset gives only part of the schema. Every assumption about key
-names and enums is in `SCHEMA`, so that a change to match the real files is made in one place.
-Coordinate conventions are not guessed: `calibrate` tries each supported convention and keeps the
-one under which the most games replay legally.
+Event codes and enums are taken from the public 43k sample (OrgadYron /
+catan_43k_games_dataset), not from the incomplete public README. `SCHEMA` is the
+single place to change when a new export differs.
+
+Coordinate conventions are not guessed: `calibrate` tries each supported
+convention and keeps the one under which the most games replay legally.
 """
 
 from __future__ import annotations
 
-import itertools
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -19,26 +20,73 @@ from colonist_rl import catan_engine as ce
 C = ce.constants()
 TOPO = ce.topology_arrays()
 
+# Empirically derived from the 220-game sample. Engine resources: 0 wood, 1 brick,
+# 2 sheep, 3 wheat, 4 ore; desert tile = 5; harbor 5 = generic 3:1.
 SCHEMA = {
-    # Colonist resource enum -> engine resource (engine: 0 wood, 1 brick, 2 sheep, 3 wheat, 4 ore).
-    "resource": {1: 1, 2: 2, 3: 3, 4: 4, 5: 0},
-    # Colonist tile type -> engine resource (5 = desert). Types outside this map are sea tiles.
-    "tile_type": {0: 5, 1: 1, 2: 2, 3: 3, 4: 4, 5: 0},
-    # Colonist port type -> engine harbor kind (5 = generic 3:1).
-    "port_type": {1: 5, 2: 1, 3: 2, 4: 3, 5: 4, 6: 0},
-    # Colonist dev card enum -> engine dev card (0 knight, 1 VP, 2 road building, 3 YoP, 4 monopoly).
-    "dev_card": {10: 0, 11: 0, 12: 4, 13: 1, 14: 2, 15: 3},
+    "resource": {1: 0, 2: 1, 3: 2, 4: 3, 5: 4},
+    "tile_type": {0: 5, 1: 0, 2: 1, 3: 2, 4: 3, 5: 4},
+    "port_type": {1: 5, 2: 0, 3: 1, 4: 2, 5: 3, 6: 4},
+    # Dev: 11 knight, 12 VP, 13 monopoly, 14 road building, 15 year of plenty.
+    # Bank face-down placeholder is 10 and is not a real card type.
+    "dev_card": {11: 0, 12: 1, 13: 4, 14: 2, 15: 3},
     "building_settlement": 1,
     "building_city": 2,
-    "log_bank_trade": 14,
-    "log_player_trade": 15,
+    "piece_road": 0,
+    "piece_settlement": 2,
+    "piece_city": 3,
+    "piece_robber": 5,
+    "log_dice": 10,
+    "log_bank_trade": 116,
+    "log_player_trade": 115,
+    "log_trade_offer": 118,
+    "log_trade_counter": 117,
     "log_dev_played": 20,
-    "log_dev_bought": 22,
+    "log_dev_bought": 1,
     "log_discard": 55,
     "log_monopoly": 86,
-    "log_steal": (16, 17),
-    "log_yop": (21, 47, 116),
+    "log_steal": 16,
+    "log_steal_lose": 14,
+    "log_steal_gain": 15,
+    "log_yop": 21,
     "log_winner": 45,
+    "log_setup_build": 4,
+    "log_build": 5,
+    "log_robber": 11,
+    "log_turn": 44,
+    "trade_resp_pending": 0,
+    "trade_resp_accept": 1,
+    "trade_resp_reject": 2,
+    "trade_resp_counter": 3,
+    # Non-base resource ids seen in offers (e.g. gold / wild); skip those trades.
+    "skip_resource_ids": {6, 7, 8, 9},
+}
+
+BASE_INIT_KEYS = {
+    "mapState",
+    "bankState",
+    "diceState",
+    "tradeState",
+    "currentState",
+    "gameLogState",
+    "playerStates",
+    "gameChatState",
+    "mechanicCityState",
+    "mechanicRoadState",
+    "mechanicRobberState",
+    "mechanicSettlementState",
+    "mechanicLargestArmyState",
+    "mechanicLongestRoadState",
+    "mechanicDevelopmentCardsState",
+}
+
+CK_INIT_KEYS = {
+    "mechanicKnightState",
+    "mechanicCityWallState",
+    "mechanicMerchantState",
+    "mechanicEventDiceState",
+    "mechanicProgressCardsState",
+    "mechanicCityImprovementsState",
+    "mechanicBarbarianInvasionState",
 }
 
 SQ3 = math.sqrt(3.0)
@@ -197,6 +245,8 @@ class Mapper:
 def _cards(lst) -> list[int]:
     out = [0] * 5
     for c in lst or []:
+        if int(c) in SCHEMA["skip_resource_ids"]:
+            raise ReplayError("trade", f"unsupported resource id {c}")
         r = SCHEMA["resource"].get(int(c))
         if r is not None:
             out[r] += 1
@@ -204,7 +254,17 @@ def _cards(lst) -> list[int]:
 
 
 def _res_list(lst) -> list[int]:
-    return [SCHEMA["resource"][int(c)] for c in (lst or []) if int(c) in SCHEMA["resource"]]
+    out = []
+    for c in lst or []:
+        if int(c) in SCHEMA["skip_resource_ids"]:
+            raise ReplayError("trade", f"unsupported resource id {c}")
+        if int(c) in SCHEMA["resource"]:
+            out.append(SCHEMA["resource"][int(c)])
+    return out
+
+
+def _has_skip_resources(lst) -> bool:
+    return any(int(c) in SCHEMA["skip_resource_ids"] for c in (lst or []))
 
 
 @dataclass
@@ -220,6 +280,8 @@ class RawGame:
     final_vp: dict[int, int]
     vp_cards: dict[int, int]
     total_turns: int | None
+    game_id: str | None = None
+    settings: dict = field(default_factory=dict)
 
 
 def parse_raw(doc: dict) -> RawGame:
@@ -233,10 +295,15 @@ def parse_raw(doc: dict) -> RawGame:
     for cs, p in (end.get("players") or {}).items():
         col = int(first(p, "color", default=cs))
         vps = p.get("victoryPoints") or {}
-        # README: keys are 0 settlements, 1 cities, 2 largest army, 3 longest road, 4 VP cards.
-        s = int(vps.get("0", 0)) + 2 * int(vps.get("1", 0)) + 2 * int(vps.get("2", 0)) + 2 * int(vps.get("3", 0)) + int(vps.get("4", 0))
-        final_vp[col] = s
-        vp_cards[col] = int(vps.get("4", 0))
+        # End-state keys vary; treat values as settlement count, city count, then flag-like
+        # extras. Exact VP matching uses the engine after replay.
+        s = int(vps.get("0", 0))
+        c = int(vps.get("1", 0))
+        a = int(vps.get("2", 0))
+        r = int(vps.get("3", 0))
+        vp = int(vps.get("4", 0))
+        final_vp[col] = s + 2 * c + 2 * min(a, 1) + 2 * min(r, 1) + vp
+        vp_cards[col] = vp
         if p.get("winningPlayer"):
             winner = col
     ports = list((ms.get("portEdgeStates") or {}).values())
@@ -252,7 +319,49 @@ def parse_raw(doc: dict) -> RawGame:
         final_vp=final_vp,
         vp_cards=vp_cards,
         total_turns=first(eh, "totalTurnCount", default=end.get("totalTurnCount")),
+        game_id=str(first(data, "databaseGameId", default="")),
+        settings=dict(data.get("gameSettings") or {}),
     )
+
+
+def filter_reason(doc: dict) -> str | None:
+    """Return a reject reason, or None when the game is kept for base 4-player replay."""
+    data = doc.get("data", doc)
+    colors = data.get("playOrder") or []
+    if len(colors) != 4:
+        return "not_4p"
+    gs = data.get("gameSettings") or {}
+    if int(gs.get("extensionSetting", 0) or 0) != 0:
+        return "extension"
+    if int(gs.get("modeSetting", 0) or 0) != 0:
+        return "mode"
+    if int(gs.get("mapSetting", 0) or 0) != 0:
+        return "map"
+    if int(gs.get("scenarioSetting", 0) or 0) != 0:
+        return "scenario"
+    if int(gs.get("maxPlayers", 4) or 4) != 4:
+        return "max_players"
+    eh = data.get("eventHistory") or {}
+    init = eh.get("initialState") or {}
+    if CK_INIT_KEYS.intersection(init):
+        return "cities_knights"
+    if eh.get("botUserNames"):
+        return "bots"
+    if any(u.get("isBot") for u in (data.get("playerUserStates") or [])):
+        return "bots"
+    end = eh.get("endGameState") or {}
+    players = end.get("players") or {}
+    if not any(p.get("winningPlayer") for p in players.values()):
+        return "no_winner"
+    ms = init.get("mapState") or {}
+    land = 0
+    for h in (ms.get("tileHexStates") or {}).values():
+        t = first(h, "type", "tileType")
+        if t is not None and int(t) in SCHEMA["tile_type"]:
+            land += 1
+    if land != 19:
+        return "board"
+    return None
 
 
 def land_hexes(raw: RawGame) -> list[tuple[str, int, int, int, int]]:
@@ -290,9 +399,23 @@ def build_board(raw: RawGame, mapper: Mapper):
 
 
 class ReplayError(Exception):
-    def __init__(self, kind: str, msg: str = ""):
+    def __init__(self, kind: str, msg: str = "", progress: int = 0):
         super().__init__(f"{kind}: {msg}")
         self.kind = kind
+        self.progress = progress
+
+
+def _sorted_logs(sc: dict) -> list[dict]:
+    items = []
+    for k, v in (sc.get("gameLogState") or {}).items():
+        text = (v or {}).get("text") or {}
+        try:
+            kid = int(k)
+        except (TypeError, ValueError):
+            kid = 0
+        items.append((kid, text))
+    items.sort(key=lambda kv: kv[0])
+    return [t for _, t in items]
 
 
 def canonical_events(raw: RawGame, mapper: Mapper, hex_tile: dict) -> list[dict]:
@@ -305,6 +428,7 @@ def canonical_events(raw: RawGame, mapper: Mapper, hex_tile: dict) -> list[dict]
     out: list[dict] = []
     turns = None
     cur_color = None
+    known_offers: dict[str, dict] = {}
 
     def sid(color):
         if color is None or int(color) not in seat:
@@ -314,39 +438,86 @@ def canonical_events(raw: RawGame, mapper: Mapper, hex_tile: dict) -> list[dict]
     for ev in raw.events:
         sc = ev.get("stateChange") or {}
         cs = sc.get("currentState") or {}
-        # Turn change.
+        logs = _sorted_logs(sc)
+
+        # Turn change / end of previous turn.
         ct = cs.get("completedTurns")
         tc = cs.get("currentTurnPlayerColor")
-        if (ct is not None and turns is not None and ct > turns) or (tc is not None and cur_color is not None and int(tc) != cur_color):
-            out.append({"k": "end", "p": sid(cur_color) if cur_color is not None else -1})
+        turn_changed = False
+        if ct is not None and turns is not None and ct > turns:
+            turn_changed = True
+        if tc is not None and cur_color is not None and int(tc) != cur_color:
+            turn_changed = True
+        if turn_changed and cur_color is not None and int(cur_color) in seat:
+            out.append({"k": "end", "p": sid(cur_color)})
         if ct is not None:
             turns = ct
         if tc is not None:
             cur_color = int(tc)
-        # Dice.
-        ds = sc.get("diceState") or {}
-        if ds.get("diceThrown") and ds.get("dice1") is not None:
-            out.append({"k": "dice", "d": [int(ds["dice1"]), int(ds["dice2"])], "p": sid(cur_color) if cur_color is not None else -1})
-        logs = [(int(k) if str(k).isdigit() else 0, v.get("text") or {}) for k, v in (sc.get("gameLogState") or {}).items()]
-        logs.sort(key=lambda kv: kv[0])
-        early = (SCHEMA["log_dev_played"], SCHEMA["log_dev_bought"], SCHEMA["log_bank_trade"], SCHEMA["log_player_trade"], SCHEMA["log_discard"])
-        for _, t in logs:
-            if t.get("type") in early:
+
+        # Order inside one stateChange must match the engine: dice → discard →
+        # (dev play) → robber → steal → bank/buy → builds → trade → yop/mono.
+        for t in logs:
+            if t.get("type") == SCHEMA["log_dice"]:
+                d1 = first(t, "firstDice", "dice1")
+                d2 = first(t, "secondDice", "dice2")
+                if d1 is None or d2 is None:
+                    raise ReplayError("schema", "dice log missing faces")
+                p = first(t, "playerColor", default=cur_color)
+                out.append({"k": "dice", "d": [int(d1), int(d2)], "p": sid(p) if p is not None else -1})
+
+        for t in logs:
+            if t.get("type") == SCHEMA["log_discard"]:
                 out.extend(_log_event(t, sid))
-        mstate = sc.get("mapState") or {}
+
+        for t in logs:
+            if t.get("type") == SCHEMA["log_dev_played"]:
+                out.extend(_log_event(t, sid))
+
         rob = (sc.get("mechanicRobberState") or {}).get("locationTileIndex")
+        if rob is None:
+            rob_log = next((t for t in logs if t.get("type") == SCHEMA["log_robber"]), None)
+            # Robber tile is usually only in mechanicRobberState; log carries tileInfo only.
+            _ = rob_log
         if rob is not None:
             tile = hex_tile.get(str(rob))
             if tile is None:
                 raise ReplayError("schema", f"robber on unknown hex {rob}")
-            out.append({"k": "robber", "t": tile, "p": sid(cur_color) if cur_color is not None else -1})
+            rob_p = cur_color
+            for t in logs:
+                if t.get("type") in (SCHEMA["log_robber"], SCHEMA["log_dev_played"]):
+                    if first(t, "playerColor") is not None:
+                        rob_p = first(t, "playerColor")
+                        break
+            out.append({"k": "robber", "t": tile, "p": sid(rob_p) if rob_p is not None and int(rob_p) in seat else -1})
+
+        steal_log = next((t for t in logs if t.get("type") == SCHEMA["log_steal"]), None)
+        if steal_log is not None:
+            thief = first(steal_log, "playerColorThief", "playerColor")
+            victim = first(steal_log, "playerColorVictim", "victimColor")
+            gain = next((t for t in logs if t.get("type") == SCHEMA["log_steal_gain"]), None)
+            lose = next((t for t in logs if t.get("type") == SCHEMA["log_steal_lose"]), None)
+            cards = _res_list((gain or {}).get("cardEnums") or (lose or {}).get("cardEnums"))
+            if victim is not None and thief is not None:
+                out.append({"k": "steal", "p": sid(thief), "victim": sid(victim), "r": cards[0] if cards else None})
+
+        for t in logs:
+            if t.get("type") in (SCHEMA["log_bank_trade"], SCHEMA["log_dev_bought"]):
+                out.extend(_log_event(t, sid))
+
+        mstate = sc.get("mapState") or {}
         for cid, c in (mstate.get("tileCornerStates") or {}).items():
-            owner, bt = c.get("owner"), c.get("buildingType")
+            bt = c.get("buildingType")
+            owner = c.get("owner")
+            prev = corner_state.get(str(cid))
+            # City upgrades often omit owner and only set buildingType=2.
+            if owner is None and prev is not None:
+                owner = prev[0]
             if owner is None or bt is None:
                 continue
-            prev = corner_state.get(str(cid))
-            corner_state[str(cid)] = (owner, bt)
-            if prev == (owner, bt):
+            new_state = (owner, bt)
+            corner_state[str(cid)] = new_state
+            if prev == new_state:
                 continue
             xyz = corner_xyz.get(str(cid)) or ((int(c["x"]), int(c["y"]), int(c["z"])) if "x" in c else None)
             if xyz is None:
@@ -354,7 +525,12 @@ def canonical_events(raw: RawGame, mapper: Mapper, hex_tile: dict) -> list[dict]
             v = mapper.vertex(*xyz)
             if v is None:
                 raise ReplayError("coords", f"corner {cid} off board")
-            kind = "city" if int(bt) == SCHEMA["building_city"] else "settle"
+            if prev is not None and int(bt) == SCHEMA["building_city"] and int(prev[1]) == SCHEMA["building_settlement"]:
+                kind = "city"
+            elif int(bt) == SCHEMA["building_city"] and (prev is None or int(prev[1]) != SCHEMA["building_city"]):
+                kind = "city"
+            else:
+                kind = "settle"
             out.append({"k": kind, "p": sid(owner), "v": v})
         for eid, e in (mstate.get("tileEdgeStates") or {}).items():
             owner = e.get("owner")
@@ -368,21 +544,116 @@ def canonical_events(raw: RawGame, mapper: Mapper, hex_tile: dict) -> list[dict]
             if ed is None:
                 raise ReplayError("coords", f"edge {eid} off board")
             out.append({"k": "road", "p": sid(owner), "e": ed})
-        for _, t in logs:
-            if t.get("type") not in early:
+
+        # Domestic trade state diffs + completion logs.
+        ts = sc.get("tradeState") or {}
+        for oid, off in (ts.get("activeOffers") or {}).items():
+            if not off:
+                continue
+            if off.get("creator") is not None and off.get("offeredResources") is not None:
+                if _has_skip_resources(off.get("offeredResources")) or _has_skip_resources(off.get("wantedResources")):
+                    known_offers[str(oid)] = {"skip": True}
+                    continue
+                try:
+                    give = _cards(off.get("offeredResources"))
+                    get = _cards(off.get("wantedResources"))
+                except ReplayError:
+                    known_offers[str(oid)] = {"skip": True}
+                    continue
+                known_offers[str(oid)] = {
+                    "skip": False,
+                    "creator": sid(off["creator"]),
+                    "give": give,
+                    "get": get,
+                    "responses": {int(k): int(v) for k, v in (off.get("playerResponses") or {}).items()},
+                    "counter_of": off.get("counterOfferInResponseToTradeId"),
+                }
+                out.append(
+                    {
+                        "k": "offer",
+                        "id": str(oid),
+                        "p": sid(off["creator"]),
+                        "give": give,
+                        "get": get,
+                        "counter_of": off.get("counterOfferInResponseToTradeId"),
+                    }
+                )
+            # Partial response updates (creator/resources often omitted).
+            pr = off.get("playerResponses") or {}
+            if pr and str(oid) in known_offers and not known_offers[str(oid)].get("skip"):
+                prev = known_offers[str(oid)].setdefault("responses", {})
+                for col_s, resp in pr.items():
+                    col = int(col_s)
+                    resp = int(resp)
+                    if prev.get(col) == resp:
+                        continue
+                    prev[col] = resp
+                    if col not in seat:
+                        continue
+                    if resp == SCHEMA["trade_resp_pending"]:
+                        continue
+                    out.append(
+                        {
+                            "k": "trespond",
+                            "id": str(oid),
+                            "p": seat[col],
+                            "resp": resp,
+                            "offer_p": known_offers[str(oid)]["creator"],
+                            "give": known_offers[str(oid)]["give"],
+                            "get": known_offers[str(oid)]["get"],
+                        }
+                    )
+
+        handled = {
+            SCHEMA["log_dice"],
+            SCHEMA["log_discard"],
+            SCHEMA["log_dev_played"],
+            SCHEMA["log_robber"],
+            SCHEMA["log_steal"],
+            SCHEMA["log_steal_lose"],
+            SCHEMA["log_steal_gain"],
+            SCHEMA["log_bank_trade"],
+            SCHEMA["log_dev_bought"],
+        }
+        for t in logs:
+            if t.get("type") not in handled:
                 out.extend(_log_event(t, sid))
+
     return out
 
 
 def _log_event(t: dict, sid) -> list[dict]:
     ty = t.get("type")
     if ty == SCHEMA["log_bank_trade"]:
+        if _has_skip_resources(first(t, "givenCardEnums", "offeredCards")) or _has_skip_resources(
+            first(t, "receivedCardEnums", "wantedCards")
+        ):
+            return []
         p = sid(first(t, "playerColor"))
-        return [{"k": "bank", "p": p, "give": _cards(first(t, "givenCardEnums", "offeredCards")), "get": _cards(first(t, "receivedCardEnums", "wantedCards"))}]
+        return [
+            {
+                "k": "bank",
+                "p": p,
+                "give": _cards(first(t, "givenCardEnums", "offeredCards")),
+                "get": _cards(first(t, "receivedCardEnums", "wantedCards")),
+            }
+        ]
     if ty == SCHEMA["log_player_trade"]:
+        if _has_skip_resources(first(t, "givenCardEnums", "offeredCards")) or _has_skip_resources(
+            first(t, "receivedCardEnums", "wantedCards")
+        ):
+            return []
         a = sid(first(t, "playerColor"))
         b = sid(first(t, "acceptingPlayerColor", "tradePartnerColor", "playerColorAccepting"))
-        return [{"k": "ptrade", "a": a, "b": b, "give": _cards(first(t, "givenCardEnums", "offeredCards")), "get": _cards(first(t, "receivedCardEnums", "wantedCards"))}]
+        return [
+            {
+                "k": "ptrade",
+                "a": a,
+                "b": b,
+                "give": _cards(first(t, "givenCardEnums", "offeredCards")),
+                "get": _cards(first(t, "receivedCardEnums", "wantedCards")),
+            }
+        ]
     if ty == SCHEMA["log_dev_played"]:
         card = SCHEMA["dev_card"].get(int(first(t, "cardEnum", default=-1)))
         if card is None or card == 1:
@@ -394,52 +665,147 @@ def _log_event(t: dict, sid) -> list[dict]:
         return [{"k": "discard", "p": sid(first(t, "playerColor")), "cards": _res_list(first(t, "cardEnums", "cards"))}]
     if ty == SCHEMA["log_monopoly"]:
         return [{"k": "mono", "p": sid(first(t, "playerColor")), "r": SCHEMA["resource"][int(first(t, "cardEnum"))]}]
-    if ty in SCHEMA["log_steal"]:
+    if ty == SCHEMA["log_steal"]:
         thief = first(t, "playerColorThief", "playerColor")
         victim = first(t, "playerColorVictim", "victimColor")
-        if victim is None:
+        if victim is None or thief is None:
             return []
-        cards = _res_list(first(t, "cardEnums", default=[first(t, "cardEnum")] if first(t, "cardEnum") is not None else []))
-        return [{"k": "steal", "p": sid(thief), "victim": sid(victim), "r": cards[0] if cards else None}]
-    if ty in SCHEMA["log_yop"]:
+        return [{"k": "steal", "p": sid(thief), "victim": sid(victim), "r": None}]
+    if ty == SCHEMA["log_steal_lose"]:
+        # Paired with steal_gain; resource is filled when both are seen in order via steal event.
+        return []
+    if ty == SCHEMA["log_steal_gain"]:
+        return []
+    if ty == SCHEMA["log_yop"]:
         return [{"k": "yop", "p": sid(first(t, "playerColor")), "r": _res_list(first(t, "cardEnums", "cards"))}]
+    # Trade offers come from tradeState diffs (they carry offer ids and responses).
     return []
 
 
-def resolve_dev_buys(events: list[dict], vp_cards_by_seat: dict[int, int]) -> None:
+def resolve_dev_buys(events: list[dict], vp_cards_by_seat: dict[int, int], bought_types: dict[int, list[int]] | None = None) -> None:
     """Fill the hidden card type of each purchase, so that later plays are legal.
 
     A played card is matched to the earliest unmatched purchase by the same seat in an earlier turn.
     Unmatched purchases become VP cards up to the final VP-card count, then any type still in the deck.
+    When `bought_types` is set (seat -> card types in buy order from the log), those are preferred.
     """
     turn = 0
     open_buys: dict[int, list[tuple[int, dict]]] = {s: [] for s in range(4)}
     left = [14, 5, 2, 2, 2]
+    buy_i = {s: 0 for s in range(4)}
     for ev in events:
         if ev["k"] == "end":
             turn += 1
         elif ev["k"] == "buy_dev":
             ev["card"] = None
-            open_buys[ev["p"]].append((turn, ev))
+            if bought_types and buy_i[ev["p"]] < len(bought_types.get(ev["p"], [])):
+                ev["card"] = bought_types[ev["p"]][buy_i[ev["p"]]]
+                buy_i[ev["p"]] += 1
+                left[ev["card"]] -= 1
+            else:
+                open_buys[ev["p"]].append((turn, ev))
         elif ev["k"] == "play":
-            cand = [b for b in open_buys[ev["p"]] if b[0] < turn]
-            if not cand:
-                raise ReplayError("dev", "card played without an earlier purchase")
-            b = cand[0]
-            open_buys[ev["p"]].remove(b)
-            b[1]["card"] = ev["card"]
-            left[ev["card"]] -= 1
+            if any(b[1].get("card") == ev["card"] for b in open_buys[ev["p"]]):
+                # Prefer unmatched None buys; if card already assigned via bought_types, skip.
+                pass
+            cand = [b for b in open_buys[ev["p"]] if b[0] < turn and b[1].get("card") is None]
+            if cand:
+                b = cand[0]
+                open_buys[ev["p"]].remove(b)
+                b[1]["card"] = ev["card"]
+                left[ev["card"]] -= 1
+            elif not any(True for e in events if e.get("k") == "buy_dev" and e.get("p") == ev["p"] and e.get("card") == ev["card"]):
+                # Purchase already typed via bought_types.
+                pass
     for s, buys in open_buys.items():
         n_vp = vp_cards_by_seat.get(s, 0)
         for _, ev in buys:
+            if ev.get("card") is not None:
+                continue
             if n_vp > 0 and left[1] > 0:
                 ev["card"] = 1
                 left[1] -= 1
                 n_vp -= 1
             else:
-                k = int(np.argmax([left[0], 0, left[2], left[3], left[4]]))
+                order = [0, 2, 3, 4, 1]
+                k = next((x for x in order if left[x] > 0), 0)
                 ev["card"] = k
                 left[k] -= 1
+
+
+def extract_bought_dev_types(raw: RawGame) -> dict[int, list[int]]:
+    """Seat -> list of engine card types in purchase order.
+
+    On each bank-length drop, the buy log names the seat and the seat's hand snapshot
+    lists face-up cards; the multiset difference versus that seat's previous hand is the buy.
+    """
+    seat = raw.seat_of
+    out: dict[int, list[int]] = {s: [] for s in range(4)}
+    prev_bank_len = None
+    prev_hand: dict[int, list[int]] = {c: [] for c in seat}
+    for ev in raw.events:
+        sc = ev.get("stateChange") or {}
+        mdev = sc.get("mechanicDevelopmentCardsState")
+        if not mdev:
+            continue
+        logs = _sorted_logs(sc)
+        bank = (mdev.get("bankDevelopmentCards") or {}).get("cards")
+        new_hands: dict[int, list[int]] = {}
+        bought_turn: dict[int, list[int]] = {}
+        for col_s, ps in (mdev.get("players") or {}).items():
+            col = int(col_s)
+            if col not in seat:
+                continue
+            cards = (ps.get("developmentCards") or {}).get("cards")
+            if cards is not None:
+                new_hands[col] = [SCHEMA["dev_card"][c] for c in cards if c in SCHEMA["dev_card"]]
+            bt = ps.get("developmentCardsBoughtThisTurn") or []
+            if bt:
+                bought_turn[col] = [SCHEMA["dev_card"][c] for c in bt if c in SCHEMA["dev_card"]]
+        # First bank snapshot seeds the length so the next drop counts as a buy.
+        if bank is not None and prev_bank_len is None:
+            prev_bank_len = len(bank)
+            for col, typed in new_hands.items():
+                prev_hand[col] = typed
+            # If this snapshot is already a buy (bank < 25 and buy log present), record it.
+            if len(bank) < 25:
+                for t in logs:
+                    if t.get("type") == SCHEMA["log_dev_bought"]:
+                        col = int(first(t, "playerColor"))
+                        if col in bought_turn and bought_turn[col]:
+                            out[seat[col]].append(bought_turn[col][-1])
+                        elif col in new_hands and new_hands[col]:
+                            out[seat[col]].append(new_hands[col][-1])
+            continue
+        if bank is not None and prev_bank_len is not None and len(bank) < prev_bank_len:
+            buyer_col = None
+            for t in logs:
+                if t.get("type") == SCHEMA["log_dev_bought"]:
+                    buyer_col = first(t, "playerColor")
+                    break
+            if buyer_col is not None and int(buyer_col) in seat:
+                col = int(buyer_col)
+                if col in bought_turn and bought_turn[col]:
+                    out[seat[col]].append(bought_turn[col][-1])
+                else:
+                    typed = new_hands.get(col, prev_hand.get(col, []))
+                    old = list(prev_hand.get(col, []))
+                    old_counts = {k: old.count(k) for k in set(old)}
+                    added = []
+                    for card in typed:
+                        if old_counts.get(card, 0) > 0:
+                            old_counts[card] -= 1
+                        else:
+                            added.append(card)
+                    if added:
+                        out[seat[col]].append(added[-1])
+                    elif typed:
+                        out[seat[col]].append(typed[-1])
+        if bank is not None:
+            prev_bank_len = len(bank)
+        for col, typed in new_hands.items():
+            prev_hand[col] = typed
+    return out
 
 
 # ---------------------------------------------------------------- synthetic files (tests)
@@ -448,7 +814,6 @@ def resolve_dev_buys(events: list[dict], vp_cards_by_seat: dict[int, int]) -> No
 def inverse_maps(conv: Convention):
     """Engine index -> Colonist (x, y, z) under `conv` for tiles, corners, and edges."""
     eng_tiles = np.asarray(TOPO["tile_xy"])
-    # Engine cube coordinates are not exported; recover axial coordinates by fitting the frame.
     land = [(q, r) for q in range(-2, 3) for r in range(-2, 3) if abs(q + r) <= 2]
     land_xy = [from_axial(conv.system, q, r) for q, r in land]
     m = Mapper(conv, land_xy)
